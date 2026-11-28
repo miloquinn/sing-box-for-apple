@@ -234,6 +234,28 @@ public class ExtensionProfile: ObservableObject {
         }
     }
 
+    public func fetchAdBlockRuntimeStatus() async -> AdBlockRuntimeStatus? {
+        if isMock || status != .connected {
+            return nil
+        }
+        guard let session = connection as? NETunnelProviderSession else {
+            return nil
+        }
+        let response: Data? = await withCheckedContinuation { continuation in
+            do {
+                try session.sendProviderMessage(AdBlockRuntimeStatus.queryMessageData) { data in
+                    continuation.resume(returning: data)
+                }
+            } catch {
+                continuation.resume(returning: nil)
+            }
+        }
+        guard let response, !response.isEmpty else {
+            return nil
+        }
+        return try? AdBlockRuntimeStatus.decodeData(response)
+    }
+
     private func prepareStartOptions() async throws -> [String: NSObject] {
         var options: [String: NSObject] = [
             "manualStart": NSNumber(value: true),
@@ -250,6 +272,11 @@ public class ExtensionProfile: ObservableObject {
         let configContent = try await profile.readAsync()
         options["configContent"] = NSString(string: configContent)
         options["profileID"] = NSNumber(value: profileID)
+
+        let moduleBundle = await AdBlockModuleManager.buildRuntimeBundle()
+        if !moduleBundle.isEffectivelyEmpty, let bundleData = try? moduleBundle.encodeData() {
+            options[ModuleRuntimeBundle.startOptionsKey] = NSData(data: bundleData)
+        }
 
         #if os(macOS)
             options["oomKillerEnabled"] = await NSNumber(value: SharedPreferences.oomKillerEnabled.get())

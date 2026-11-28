@@ -8,13 +8,7 @@ public enum Variant {
         public static let useSystemExtension = false
     #endif
 
-    #if os(iOS)
-        public static let applicationName = "SFI"
-    #elseif os(macOS)
-        public static let applicationName = "SFM"
-    #elseif os(tvOS)
-        public static let applicationName = "SFT"
-    #endif
+    public static let applicationName = "Origo-B"
 
     public static let isBeta = LibboxVersion().contains("-")
 

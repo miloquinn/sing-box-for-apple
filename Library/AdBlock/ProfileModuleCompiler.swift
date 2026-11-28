@@ -1,0 +1,447 @@
+import Foundation
+
+/// Pure, non-invasive sing-box JSON5 configuration compiler.
+/// Takes the user's original sing-box config string and an immutable `ModuleRuntimeBundle`,
+/// returning a new JSON string with L1 ad-block rules and (optionally) loop-proof L2 MITM routing injected.
+/// When `bundle.isEffectivelyEmpty` is true, returns the original config string untouched byte-for-byte.
+public enum ProfileModuleCompiler {
+    public static let mitmOutboundTag = "__sba_mitm_out"
+    public static let mitmUpstreamInboundTag = "__sba_mitm_upstream_in"
+
+    public struct CompilationResult: Sendable {
+        public let configContent: String
+        public let didModify: Bool
+        public let appliedL1Rules: Int
+        public let appliedMITMRouting: Bool
+
+        public init(configContent: String, didModify: Bool, appliedL1Rules: Int, appliedMITMRouting: Bool) {
+            self.configContent = configContent
+            self.didModify = didModify
+            self.appliedL1Rules = appliedL1Rules
+            self.appliedMITMRouting = appliedMITMRouting
+        }
+    }
+
+    public static func compile(
+        rawConfig: String,
+        bundle: ModuleRuntimeBundle,
+        mitmListenPort: Int? = nil,
+        mitmUpstreamPort: Int? = nil
+    ) throws -> CompilationResult {
+        guard !bundle.isEffectivelyEmpty else {
+            return CompilationResult(configContent: rawConfig, didModify: false, appliedL1Rules: 0, appliedMITMRouting: false)
+        }
+
+        let enableMITMRouting = bundle.hasActiveMITM && mitmListenPort != nil && mitmUpstreamPort != nil
+        guard bundle.hasL1Content || enableMITMRouting else {
+            return CompilationResult(configContent: rawConfig, didModify: false, appliedL1Rules: 0, appliedMITMRouting: false)
+        }
+
+        guard let data = rawConfig.data(using: .utf8) else {
+            throw NSError(domain: "ProfileModuleCompiler", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Profile config is not valid UTF-8",
+            ])
+        }
+
+        let parsedAny = try JSONSerialization.jsonObject(with: data, options: [.mutableContainers, .json5Allowed])
+        guard var root = parsedAny as? [String: Any] else {
+            throw NSError(domain: "ProfileModuleCompiler", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Profile root must be a JSON object",
+            ])
+        }
+
+        let directOutboundTag = findDirectOutboundTag(in: root)
+        var route = (root["route"] as? [String: Any]) ?? [:]
+        var existingRouteRules = (route["rules"] as? [[String: Any]]) ?? []
+
+        // Preserve any leading DNS hijack / sniff rules at the very front so DNS resolution is never disturbed.
+        var leadingPrefixRules: [[String: Any]] = []
+        var hasEarlySniff = false
+        while let first = existingRouteRules.first, isLeadingBootstrapRule(first) {
+            if (first["action"] as? String) == "sniff" {
+                hasEarlySniff = true
+            }
+            leadingPrefixRules.append(existingRouteRules.removeFirst())
+        }
+
+        var injectedRouteRules: [[String: Any]] = []
+        if !hasEarlySniff {
+            injectedRouteRules.append(["action": "sniff"])
+        }
+
+        // 1. L1 Module Rules (Direct exceptions + Reject + Reject-Drop)
+        let l1RouteRules = buildL1RouteRules(from: bundle.rules, directOutboundTag: directOutboundTag)
+        injectedRouteRules.append(contentsOf: l1RouteRules)
+
+        // 2. L1 DNS Rules ([Host] entries + exact/suffix domain rejects for fast DNS-level blocking)
+        if !bundle.hosts.isEmpty || !bundle.rules.isEmpty {
+            var dns = (root["dns"] as? [String: Any]) ?? [:]
+            var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
+            let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts)
+            if !l1DNSRules.isEmpty {
+                existingDNSRules.insert(contentsOf: l1DNSRules, at: 0)
+                dns["rules"] = existingDNSRules
+                root["dns"] = dns
+            }
+        }
+
+        // 3. L2 MITM Routing (Loop-Proof + QUIC fallback for MITM hostnames only)
+        var appliedMITM = false
+        if enableMITMRouting, let mitmPort = mitmListenPort, let upstreamPort = mitmUpstreamPort {
+            let (hostMatchRule, excludedRule, targetPorts) = buildMITMHostMatchers(
+                hostnames: bundle.mitmHostnames,
+                excludedHostnames: bundle.mitmExcludedHostnames
+            )
+
+            if !hostMatchRule.isEmpty {
+                // Inject internal upstream SOCKS5 inbound (used by MITM engine to send traffic back through user's original route rules)
+                var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
+                inbounds.removeAll { ($0["tag"] as? String) == mitmUpstreamInboundTag }
+                inbounds.append([
+                    "type": "socks",
+                    "tag": mitmUpstreamInboundTag,
+                    "listen": "127.0.0.1",
+                    "listen_port": upstreamPort,
+                ])
+                root["inbounds"] = inbounds
+
+                // Inject internal HTTP CONNECT outbound pointing to our in-process MITM proxy
+                var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
+                outbounds.removeAll { ($0["tag"] as? String) == mitmOutboundTag }
+                outbounds.append([
+                    "type": "http",
+                    "tag": mitmOutboundTag,
+                    "server": "127.0.0.1",
+                    "server_port": mitmPort,
+                ])
+                root["outbounds"] = outbounds
+
+                // 3a. Reject UDP/443 QUIC ONLY for MITM hostnames so apps fall back cleanly to TCP/443 HTTPS.
+                var quicSubRules: [[String: Any]] = [
+                    ["inbound": [mitmUpstreamInboundTag], "invert": true],
+                    ["network": "udp", "port": [443]],
+                    hostMatchRule,
+                ]
+                if let excludedRule {
+                    quicSubRules.append(excludedRule)
+                }
+                injectedRouteRules.append([
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": quicSubRules,
+                    "action": "reject",
+                ])
+
+                // 3b. Redirect TCP traffic for MITM hostnames on target ports to `__sba_mitm_out` (excluding our own upstream inbound!).
+                var tcpSubRules: [[String: Any]] = [
+                    ["inbound": [mitmUpstreamInboundTag], "invert": true],
+                    ["network": "tcp", "port": Array(targetPorts).sorted()],
+                    hostMatchRule,
+                ]
+                if let excludedRule {
+                    tcpSubRules.append(excludedRule)
+                }
+                injectedRouteRules.append([
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": tcpSubRules,
+                    "outbound": mitmOutboundTag,
+                ])
+
+                appliedMITM = true
+            }
+        }
+
+        route["rules"] = leadingPrefixRules + injectedRouteRules + existingRouteRules
+        root["route"] = route
+
+        let outputData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        guard let outputString = String(data: outputData, encoding: .utf8) else {
+            throw NSError(domain: "ProfileModuleCompiler", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to serialize compiled profile JSON",
+            ])
+        }
+
+        return CompilationResult(
+            configContent: outputString,
+            didModify: true,
+            appliedL1Rules: bundle.rules.count + bundle.hosts.count,
+            appliedMITMRouting: appliedMITM
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func isLeadingBootstrapRule(_ rule: [String: Any]) -> Bool {
+        guard let action = rule["action"] as? String else { return false }
+        return action == "sniff" || action == "hijack-dns"
+    }
+
+    private static func findDirectOutboundTag(in root: [String: Any]) -> String? {
+        guard let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
+        for outbound in outbounds {
+            if (outbound["type"] as? String) == "direct", let tag = outbound["tag"] as? String, !tag.isEmpty {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func buildL1RouteRules(from entries: [AdBlockRuleEntry], directOutboundTag: String?) -> [[String: Any]] {
+        var result: [[String: Any]] = []
+
+        // Group simple (no protocol/port filter) entries by action to keep JSON compact and fast in sing-box.
+        var directDomains: [String] = []
+        var directSuffixes: [String] = []
+        var directKeywords: [String] = []
+        var directRegexes: [String] = []
+        var directCIDRs: [String] = []
+
+        var rejectDomains: [String] = []
+        var rejectSuffixes: [String] = []
+        var rejectKeywords: [String] = []
+        var rejectRegexes: [String] = []
+        var rejectCIDRs: [String] = []
+
+        var dropDomains: [String] = []
+        var dropSuffixes: [String] = []
+        var dropKeywords: [String] = []
+        var dropRegexes: [String] = []
+        var dropCIDRs: [String] = []
+
+        var scopedEntries: [AdBlockRuleEntry] = []
+
+        for entry in entries {
+            if entry.protocolFilter != nil || entry.portFilter != nil {
+                scopedEntries.append(entry)
+                continue
+            }
+            switch entry.action {
+            case .direct:
+                appendMatcher(entry, domains: &directDomains, suffixes: &directSuffixes, keywords: &directKeywords, regexes: &directRegexes, cidrs: &directCIDRs)
+            case .reject:
+                appendMatcher(entry, domains: &rejectDomains, suffixes: &rejectSuffixes, keywords: &rejectKeywords, regexes: &rejectRegexes, cidrs: &rejectCIDRs)
+            case .rejectDrop:
+                appendMatcher(entry, domains: &dropDomains, suffixes: &dropSuffixes, keywords: &dropKeywords, regexes: &dropRegexes, cidrs: &dropCIDRs)
+            }
+        }
+
+        // Direct exceptions take precedence over reject rules inside modules
+        if let directTag = directOutboundTag {
+            if let rule = makeDomainRule(domains: directDomains, suffixes: directSuffixes, keywords: directKeywords, regexes: directRegexes) {
+                var r = rule
+                r["outbound"] = directTag
+                result.append(r)
+            }
+            if !directCIDRs.isEmpty {
+                result.append(["ip_cidr": directCIDRs, "outbound": directTag])
+            }
+        }
+
+        if let rule = makeDomainRule(domains: rejectDomains, suffixes: rejectSuffixes, keywords: rejectKeywords, regexes: rejectRegexes) {
+            var r = rule
+            r["action"] = "reject"
+            result.append(r)
+        }
+        if !rejectCIDRs.isEmpty {
+            result.append(["ip_cidr": rejectCIDRs, "action": "reject"])
+        }
+
+        if let rule = makeDomainRule(domains: dropDomains, suffixes: dropSuffixes, keywords: dropKeywords, regexes: dropRegexes) {
+            var r = rule
+            r["action"] = "reject"
+            r["method"] = "drop"
+            result.append(r)
+        }
+        if !dropCIDRs.isEmpty {
+            result.append(["ip_cidr": dropCIDRs, "action": "reject", "method": "drop"])
+        }
+
+        // Scoped rules (e.g., AND,((DOMAIN-SUFFIX,foo.com),(PROTOCOL,UDP)),REJECT)
+        for entry in scopedEntries {
+            var rule: [String: Any] = [:]
+            switch entry.kind {
+            case .domain:
+                rule["domain"] = [entry.value]
+            case .domainSuffix:
+                rule["domain_suffix"] = [entry.value]
+            case .domainKeyword:
+                rule["domain_keyword"] = [entry.value]
+            case .domainRegex:
+                rule["domain_regex"] = [entry.value]
+            case .ipCIDR, .ipCIDR6:
+                rule["ip_cidr"] = [entry.value]
+            }
+            if let proto = entry.protocolFilter {
+                if proto == "quic" {
+                    rule["protocol"] = ["quic"]
+                } else {
+                    rule["network"] = proto
+                }
+            }
+            if let port = entry.portFilter {
+                rule["port"] = [port]
+            }
+            switch entry.action {
+            case .direct:
+                if let directTag = directOutboundTag {
+                    rule["outbound"] = directTag
+                    result.append(rule)
+                }
+            case .reject:
+                rule["action"] = "reject"
+                result.append(rule)
+            case .rejectDrop:
+                rule["action"] = "reject"
+                rule["method"] = "drop"
+                result.append(rule)
+            }
+        }
+
+        return result
+    }
+
+    private static func appendMatcher(
+        _ entry: AdBlockRuleEntry,
+        domains: inout [String],
+        suffixes: inout [String],
+        keywords: inout [String],
+        regexes: inout [String],
+        cidrs: inout [String]
+    ) {
+        switch entry.kind {
+        case .domain:
+            domains.append(entry.value)
+        case .domainSuffix:
+            suffixes.append(entry.value)
+        case .domainKeyword:
+            keywords.append(entry.value)
+        case .domainRegex:
+            regexes.append(entry.value)
+        case .ipCIDR, .ipCIDR6:
+            cidrs.append(entry.value)
+        }
+    }
+
+    private static func makeDomainRule(
+        domains: [String],
+        suffixes: [String],
+        keywords: [String],
+        regexes: [String]
+    ) -> [String: Any]? {
+        var rule: [String: Any] = [:]
+        if !domains.isEmpty { rule["domain"] = domains }
+        if !suffixes.isEmpty { rule["domain_suffix"] = suffixes }
+        if !keywords.isEmpty { rule["domain_keyword"] = keywords }
+        if !regexes.isEmpty { rule["domain_regex"] = regexes }
+        return rule.isEmpty ? nil : rule
+    }
+
+    private static func buildL1DNSRules(hosts: [AdBlockHostEntry]) -> [[String: Any]] {
+        var nxDomains: [String] = []
+        var nxSuffixes: [String] = []
+        var nxRegexes: [String] = []
+        var staticRules: [[String: Any]] = []
+
+        for host in hosts {
+            let pattern = host.pattern.lowercased()
+            let val = host.value.trimmingCharacters(in: .whitespaces)
+            let isBlock = (val == "0.0.0.0" || val == "::" || val == "::0" || val == "127.0.0.1")
+
+            if isBlock {
+                classifyDomainPattern(pattern, exact: &nxDomains, suffix: &nxSuffixes, regex: &nxRegexes)
+            } else if !pattern.contains("*") && !pattern.contains("?") {
+                // Static A / AAAA record for exact domain
+                let recordType = val.contains(":") ? "AAAA" : "A"
+                let fqdn = pattern.hasSuffix(".") ? pattern : "\(pattern)."
+                staticRules.append([
+                    "domain": [pattern],
+                    "query_type": recordType,
+                    "action": "predefined",
+                    "rcode": "NOERROR",
+                    "answer": ["\(fqdn) IN \(recordType) \(val)"],
+                ])
+            }
+        }
+
+        var rules: [[String: Any]] = []
+        if let nxRule = makeDomainRule(domains: nxDomains, suffixes: nxSuffixes, keywords: [], regexes: nxRegexes) {
+            var r = nxRule
+            r["action"] = "predefined"
+            r["rcode"] = "NXDOMAIN"
+            rules.append(r)
+        }
+        rules.append(contentsOf: staticRules)
+        return rules
+    }
+
+    private static func buildMITMHostMatchers(
+        hostnames: [String],
+        excludedHostnames: [String]
+    ) -> (matchRule: [String: Any], excludedRule: [String: Any]?, ports: Set<Int>) {
+        var exact: [String] = []
+        var suffix: [String] = []
+        var regex: [String] = []
+        var ports: Set<Int> = [80, 443]
+        var matchAll = false
+
+        for raw in hostnames {
+            let parsed = AdBlockPatternUtility.splitMITMHostAndPort(raw)
+            if parsed.isExcluded { continue }
+            if let port = parsed.port {
+                ports.insert(port)
+            }
+            if parsed.host == "*" {
+                matchAll = true
+            } else {
+                classifyDomainPattern(parsed.host, exact: &exact, suffix: &suffix, regex: &regex)
+            }
+        }
+
+        var matchRule: [String: Any] = [:]
+        if matchAll {
+            matchRule["domain_regex"] = [".+"]
+        } else {
+            if !exact.isEmpty { matchRule["domain"] = exact }
+            if !suffix.isEmpty { matchRule["domain_suffix"] = suffix }
+            if !regex.isEmpty { matchRule["domain_regex"] = regex }
+        }
+
+        var exExact: [String] = []
+        var exSuffix: [String] = []
+        var exRegex: [String] = []
+        for raw in excludedHostnames {
+            let parsed = AdBlockPatternUtility.splitMITMHostAndPort(raw)
+            classifyDomainPattern(parsed.host, exact: &exExact, suffix: &exSuffix, regex: &exRegex)
+        }
+
+        var excludedRule: [String: Any]?
+        if var ex = makeDomainRule(domains: exExact, suffixes: exSuffix, keywords: [], regexes: exRegex) {
+            ex["invert"] = true
+            excludedRule = ex
+        }
+
+        return (matchRule, excludedRule, ports)
+    }
+
+    private static func classifyDomainPattern(
+        _ pattern: String,
+        exact: inout [String],
+        suffix: inout [String],
+        regex: inout [String]
+    ) {
+        guard !pattern.isEmpty else { return }
+        if !pattern.contains("*") && !pattern.contains("?") {
+            exact.append(pattern)
+        } else if pattern.hasPrefix("*.") {
+            let rest = String(pattern.dropFirst(2))
+            if !rest.isEmpty && !rest.contains("*") && !rest.contains("?") {
+                suffix.append(rest)
+            } else {
+                regex.append(AdBlockPatternUtility.wildcardToRegex(pattern))
+            }
+        } else {
+            regex.append(AdBlockPatternUtility.wildcardToRegex(pattern))
+        }
+    }
+}

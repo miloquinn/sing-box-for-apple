@@ -81,6 +81,20 @@ enum Database {
                 t.column("secret", .text).notNull().defaults(to: "")
             }
         }
+        migrator.registerMigration("add_adblock_modules") { db in
+            try db.create(table: "adblock_modules") { t in
+                t.autoIncrementedPrimaryKey("id")
+                t.column("name", .text).notNull()
+                t.column("summary", .text).notNull().defaults(to: "")
+                t.column("order", .integer).notNull()
+                t.column("format", .integer).notNull().defaults(to: AdBlockModuleFormat.auto.rawValue)
+                t.column("sourceType", .integer).notNull().defaults(to: AdBlockModuleSourceType.local.rawValue)
+                t.column("path", .text).notNull()
+                t.column("remoteURL", .text)
+                t.column("enabled", .boolean).notNull().defaults(to: true)
+                t.column("lastUpdated", .datetime)
+            }
+        }
         try migrator.migrate(database)
         return database
     }

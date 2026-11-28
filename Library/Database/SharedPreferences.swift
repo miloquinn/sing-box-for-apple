@@ -165,4 +165,9 @@ public enum SharedPreferences {
 
     public static let enabledDashboardCards = Preference<[String]>("enabled_dashboard_cards", defaultValue: [])
     public static let dashboardCardOrder = Preference<[String]>("dashboard_card_order", defaultValue: [])
+
+    // AdBlock Modules & MITM
+
+    public static let adblockEnabled = Preference<Bool>("adblock_enabled", defaultValue: true)
+    public static let mitmEnabled = Preference<Bool>("adblock_mitm_enabled", defaultValue: false)
 }

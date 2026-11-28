@@ -69,6 +69,23 @@ public struct TailscaleEndpointData: Identifiable {
     }
 }
 
+enum StatusSubscriptionErrorFilter {
+    static func shouldSuppress(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("invalid argument")
+            || lower.contains("context canceled")
+            || lower.contains("code = canceled")
+            || lower.contains("code = unavailable")
+            || lower.contains("transport is closing")
+            || lower.contains("use of closed")
+            || lower.contains("file already closed")
+            || lower.contains("broken pipe")
+            || lower.contains("connection reset")
+            || lower.hasSuffix(": eof")
+            || lower == "eof"
+    }
+}
+
 @MainActor
 public final class TailscaleStatusViewModel: BaseViewModel {
     @Published public var endpoints: [TailscaleEndpointData] = []
@@ -179,13 +196,14 @@ public final class TailscaleStatusViewModel: BaseViewModel {
         func onError(_ message: String?) {
             DispatchQueue.main.async { [self] in
                 guard let viewModel, viewModel.isSubscribed else { return }
+                let hadEndpoints = !viewModel.endpoints.isEmpty
                 viewModel.isSubscribed = false
                 viewModel.statusSubscription = nil
                 viewModel.endpoints = []
                 viewModel.peerStore?.sshPeers = []
                 viewModel.peerStore?.quickConnectPeerIDs = []
                 viewModel.setUnreadCount(0)
-                if let message {
+                if hadEndpoints, let message, !StatusSubscriptionErrorFilter.shouldSuppress(message) {
                     viewModel.alert = AlertState(errorMessage: message)
                 }
             }

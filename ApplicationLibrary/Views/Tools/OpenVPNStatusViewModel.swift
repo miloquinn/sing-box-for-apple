@@ -128,10 +128,11 @@ public final class OpenVPNStatusViewModel: BaseViewModel {
         func onError(_ message: String?) {
             DispatchQueue.main.async { [self] in
                 guard let viewModel, viewModel.isSubscribed else { return }
+                let hadEndpoints = !viewModel.endpoints.isEmpty
                 viewModel.isSubscribed = false
                 viewModel.statusSubscription = nil
                 viewModel.endpoints = []
-                if let message {
+                if hadEndpoints, let message, !StatusSubscriptionErrorFilter.shouldSuppress(message) {
                     viewModel.alert = AlertState(errorMessage: message)
                 }
             }

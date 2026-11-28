@@ -53,6 +53,31 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     private let serviceQueue = DispatchQueue(label: "io.nekohasekai.sfamt.service")
     private var serviceStopped = false
     private var startOptionsURL: URL?
+    private var currentWorkingPath: String?
+    private var storedAdBlockStatus = AdBlockRuntimeStatus()
+    #if !os(tvOS)
+        private var mitmProxyServer: MITMProxyServer?
+    #endif
+
+    private func setAdBlockStatus(_ status: AdBlockRuntimeStatus) {
+        stateLock.lock()
+        storedAdBlockStatus = status
+        stateLock.unlock()
+    }
+
+    private func currentAdBlockStatus() -> AdBlockRuntimeStatus {
+        stateLock.lock()
+        var status = storedAdBlockStatus
+        #if !os(tvOS)
+            if let server = mitmProxyServer {
+                let counters = server.statsSnapshot()
+                status.interceptedRequestCount = counters.intercepted
+                status.rewrittenOrBlockedCount = counters.rewrittenOrBlocked
+            }
+        #endif
+        stateLock.unlock()
+        return status
+    }
 
     public struct OverridePreferences {
         public var includeAllNetworks: Bool = false
@@ -152,6 +177,12 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             } catch {
                 Self.logger.error("read profile failed, using snapshot: \(error.localizedDescription, privacy: .public)")
             }
+            let freshBundle = await AdBlockModuleManager.buildRuntimeBundle()
+            if !freshBundle.isEffectivelyEmpty, let bundleData = try? freshBundle.encodeData() {
+                options[ModuleRuntimeBundle.startOptionsKey] = NSData(data: bundleData)
+            } else {
+                options.removeValue(forKey: ModuleRuntimeBundle.startOptionsKey)
+            }
         #endif
         return options
     }
@@ -204,6 +235,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #endif
 
         startOptionsURL = URL(fileURLWithPath: basePath).appendingPathComponent(ExtensionStartOptions.snapshotFileName)
+        currentWorkingPath = workingPath
 
         #if os(macOS)
             if Variant.useSystemExtension {
@@ -324,19 +356,140 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func stopMITMProxy() {
+        #if !os(tvOS)
+            stateLock.lock()
+            let server = mitmProxyServer
+            mitmProxyServer = nil
+            stateLock.unlock()
+            server?.stop()
+        #endif
+    }
+
+    private func prepareCompiledConfig(rawConfig: String) -> (configContent: String, didModify: Bool) {
+        stopMITMProxy()
+
+        guard let bundleData = tunnelOptions?[ModuleRuntimeBundle.startOptionsKey] as? Data else {
+            setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
+            return (rawConfig, false)
+        }
+        let bundle: ModuleRuntimeBundle
+        do {
+            bundle = try ModuleRuntimeBundle.decodeData(bundleData)
+        } catch {
+            writeMessage("(adblock) decode runtime bundle failed, using raw config: \(error.localizedDescription)", level: .warn)
+            setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
+            return (rawConfig, false)
+        }
+
+        guard !bundle.isEffectivelyEmpty else {
+            setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
+            return (rawConfig, false)
+        }
+
+        var mitmPort: Int?
+        var upstreamPort: Int?
+        var mitmDegradeReason: String?
+
+        #if !os(tvOS)
+            if bundle.hasActiveMITM {
+                do {
+                    let allocatedUpstream = try MITMProxyServer.allocateFreeLoopbackPort()
+                    let server = try MITMProxyServer(
+                        bundle: bundle,
+                        upstreamSocksPort: allocatedUpstream,
+                        workingPath: currentWorkingPath,
+                        logHandler: { [weak self] message in
+                            self?.writeMessage(message, level: .info)
+                        }
+                    )
+                    let boundMITMPort = try server.start()
+                    stateLock.lock()
+                    mitmProxyServer = server
+                    stateLock.unlock()
+                    mitmPort = boundMITMPort
+                    upstreamPort = allocatedUpstream
+                    writeMessage("(mitm) proxy listening on 127.0.0.1:\(boundMITMPort) (upstream socks 127.0.0.1:\(allocatedUpstream))", level: .info)
+                } catch {
+                    stopMITMProxy()
+                    mitmDegradeReason = error.localizedDescription
+                    writeMessage("(mitm) startup failed, degrading gracefully without MITM: \(error.localizedDescription)", level: .warn)
+                }
+            }
+        #endif
+
+        let rewriteAndScriptCount = bundle.urlRewrites.count + bundle.headerRewrites.count + bundle.bodyRewrites.count + bundle.mapLocals.count + bundle.scripts.count
+
+        do {
+            let compiled = try ProfileModuleCompiler.compile(
+                rawConfig: rawConfig,
+                bundle: bundle,
+                mitmListenPort: mitmPort,
+                mitmUpstreamPort: upstreamPort
+            )
+            if compiled.didModify {
+                writeMessage(
+                    "(adblock) compiled profile: L1 rules=\(compiled.appliedL1Rules), MITM=\(compiled.appliedMITMRouting)",
+                    level: .info
+                )
+            }
+            if !compiled.appliedMITMRouting {
+                stopMITMProxy()
+            }
+            let runtimeState: AdBlockRuntimeState
+            if compiled.appliedMITMRouting {
+                runtimeState = .active
+            } else if mitmDegradeReason != nil {
+                runtimeState = .degraded
+            } else if compiled.appliedL1Rules > 0 {
+                runtimeState = .l1Only
+            } else {
+                runtimeState = .inactive
+            }
+            setAdBlockStatus(AdBlockRuntimeStatus(
+                state: runtimeState,
+                mitmActive: compiled.appliedMITMRouting,
+                mitmListenPort: compiled.appliedMITMRouting ? (mitmPort ?? 0) : 0,
+                appliedL1Rules: compiled.appliedL1Rules,
+                mitmHostnameCount: compiled.appliedMITMRouting ? bundle.mitmHostnames.count : 0,
+                rewriteAndScriptCount: compiled.appliedMITMRouting ? rewriteAndScriptCount : 0,
+                degradedReason: mitmDegradeReason
+            ))
+            return (compiled.configContent, compiled.didModify)
+        } catch {
+            stopMITMProxy()
+            setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
+            writeMessage("(adblock) compile failed, falling back to raw config: \(error.localizedDescription)", level: .warn)
+            return (rawConfig, false)
+        }
+    }
+
     private func startService() throws {
         guard let commandServer else {
             throw ExtensionStartupError("(packet-tunnel) error: command server stopped")
         }
-        guard let configContent = tunnelOptions?["configContent"] as? String else {
+        guard let rawConfigContent = tunnelOptions?["configContent"] as? String else {
             throw ExtensionStartupError("(packet-tunnel) error: missing configContent in tunnel options")
         }
 
+        let (effectiveConfig, didModify) = prepareCompiledConfig(rawConfig: rawConfigContent)
+
         let options = LibboxOverrideOptions()
         do {
-            try commandServer.startOrReloadService(configContent, options: options)
+            try commandServer.startOrReloadService(effectiveConfig, options: options)
         } catch {
-            throw ExtensionStartupError("(packet-tunnel) error: start service: \(error.localizedDescription)")
+            if didModify {
+                stopMITMProxy()
+                setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
+                writeMessage("(adblock) compiled config failed to start (\(error.localizedDescription)), falling back to original profile", level: .warn)
+                do {
+                    try commandServer.startOrReloadService(rawConfigContent, options: options)
+                } catch let fallbackError {
+                    throw ExtensionStartupError("(packet-tunnel) error: start service: \(fallbackError.localizedDescription)")
+                }
+            } else {
+                throw ExtensionStartupError("(packet-tunnel) error: start service: \(error.localizedDescription)")
+            }
         }
         #if os(macOS)
             if !Variant.useSystemExtension, commandServer.needWIFIState() {
@@ -361,6 +514,8 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     #endif
 
     func stopService() {
+        stopMITMProxy()
+        setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
         do {
             try commandServer?.closeService()
         } catch {
@@ -447,6 +602,9 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     }
 
     override open func handleAppMessage(_ messageData: Data) async -> Data? {
+        if messageData == AdBlockRuntimeStatus.queryMessageData {
+            return try? currentAdBlockStatus().encodeData()
+        }
         #if os(iOS) || os(tvOS)
             profileUpdater?.cancel()
             defer {

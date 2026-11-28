@@ -20,7 +20,7 @@ public extension Notification.Name {
 
 public enum SettingsPage: Hashable {
     case app
-    case core, packetTunnel, onDemandRules, profileOverride, remoteControl, sponsors
+    case core, packetTunnel, onDemandRules, profileOverride, modules, remoteControl, sponsors
 }
 
 public struct SettingView: View {
@@ -29,7 +29,7 @@ public struct SettingView: View {
             self
         }
 
-        case app, core, packetTunnel, onDemandRules, profileOverride, remoteControl, sponsors
+        case app, core, packetTunnel, onDemandRules, profileOverride, modules, remoteControl, sponsors
 
         #if os(macOS)
             var page: SettingsPage {
@@ -44,6 +44,8 @@ public struct SettingView: View {
                     return .onDemandRules
                 case .profileOverride:
                     return .profileOverride
+                case .modules:
+                    return .modules
                 case .remoteControl:
                     return .remoteControl
                 case .sponsors:
@@ -68,6 +70,8 @@ public struct SettingView: View {
                 return String(localized: "On Demand Rules")
             case .profileOverride:
                 return String(localized: "Profile Override")
+            case .modules:
+                return String(localized: "Modules")
             case .remoteControl:
                 return String(localized: "Remote Control")
             case .sponsors:
@@ -87,6 +91,8 @@ public struct SettingView: View {
                 return "filemenu.and.selection"
             case .profileOverride:
                 return "square.dashed.inset.filled"
+            case .modules:
+                return "shield.lefthalf.filled"
             case .remoteControl:
                 return "antenna.radiowaves.left.and.right"
             case .sponsors:
@@ -108,6 +114,8 @@ public struct SettingView: View {
                     OnDemandRulesView()
                 case .profileOverride:
                     ProfileOverrideView()
+                case .modules:
+                    ModuleListView()
                 case .remoteControl:
                     RemoteControlView()
                 case .sponsors:
@@ -151,6 +159,8 @@ public struct SettingView: View {
                     OnDemandRulesView()
                 case .profileOverride:
                     ProfileOverrideView()
+                case .modules:
+                    ModuleListView()
                 case .remoteControl:
                     RemoteControlView()
                 case .sponsors:
@@ -176,6 +186,7 @@ public struct SettingView: View {
                 #endif
                 Tabs.onDemandRules.navigationLink
                 Tabs.profileOverride.navigationLink
+                Tabs.modules.navigationLink
                 #if !os(tvOS)
                     remoteControlLink
                 #endif
