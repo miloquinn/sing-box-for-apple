@@ -1,5 +1,19 @@
 # Change Log
 
+## 2026-11-28 — 新增 Egern（`.yaml`/`.yml`）去广告与 MITM 模块解析支持
+
+### 改动
+- **零外部依赖 Egern 解析器（`Library/AdBlock/EgernModuleParser.swift`）**：
+  - 实现纯 Swift 缩进式 YAML 子集解析器，支持行内/整行注释、单双引号转义、行内数组（`[a, b]`）、块序列及嵌套映射，不引入额外 SPM 依赖。
+  - 支持解析 Egern 模块的元数据、`#!` 注释头及 `{{{key}}}` 参数替换、`mitm.hostnames` / `hostname`（含 `-exclude` 排除与 `%APPEND%`/`%INSERT%`）、`rules`、`url_rewrites`、`header_rewrites`、`body_rewrites`（正则与 `jq`）以及 `scriptings`（`http_request` / `http_response`），统一输出 `ParsedAdBlockModule(format: .egern)`。
+- **格式枚举与存储接入（`AdBlockModels.swift`、`AdBlockModuleManager.swift`）**：
+  - `AdBlockModuleFormat` 新增 `case egern = 3`（展示名 `Egern`），扩展 `AdBlockModuleParser.detectFormat` 同时支持 `.yaml`/`.yml` 文件名与 YAML 关键字段自动识别，并将 `.egern` 存储扩展名映射为 `.yaml`。
+- **文档同步**：更新 `Project.md` 目录树与核心链路索引。
+
+### 验证结果
+- `swiftc -parse` 对 `AdBlockModels.swift`、`EgernModuleParser.swift`、`AdBlockModuleManager.swift`、`ImportModuleView.swift` 语法校验通过。
+- `swiftc -Onone` 链接 `Library/AdBlock` 解析器源码与独立测试套件，**3/3 测试套件全部通过**（覆盖完整 Egern 模块解析、边界回退、`detectFormat` 自动识别及 Surge/QX 回归检查）；因当前工作区未放置 `Libbox.xcframework`，未执行全量 Xcode App 目标构建。
+
 ## 2026-11-27 — 支持 Surge / Quantumult X 去广告模块与进程内 HTTPS MITM 引擎
 
 ### 背景与目标

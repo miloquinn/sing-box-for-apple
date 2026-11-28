@@ -6,6 +6,7 @@ public enum AdBlockModuleFormat: Int, Codable, CaseIterable, Sendable {
     case auto = 0
     case surge = 1
     case quantumultX = 2
+    case egern = 3
 
     public var displayName: String {
         switch self {
@@ -15,6 +16,8 @@ public enum AdBlockModuleFormat: Int, Codable, CaseIterable, Sendable {
             return "Surge"
         case .quantumultX:
             return "Quantumult X"
+        case .egern:
+            return "Egern"
         }
     }
 }
@@ -468,11 +471,15 @@ public enum AdBlockModuleParser {
             if lower.hasSuffix(".qxrewrite") || lower.hasSuffix(".snippet") || lower.hasSuffix(".qx") {
                 return .quantumultX
             }
+            if lower.hasSuffix(".yaml") || lower.hasSuffix(".yml") {
+                return .egern
+            }
         }
 
         let lines = content.components(separatedBy: .newlines)
         var surgeScore = 0
         var qxScore = 0
+        var egernScore = 0
 
         for rawLine in lines.prefix(200) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -486,6 +493,17 @@ public enum AdBlockModuleParser {
             }
             if lower == "[rewrite_local]" || lower == "[filter_local]" || lower == "[rewrite_remote]" || lower == "[filter_remote]" {
                 qxScore += 5
+            }
+            if lower == "mitm:" || lower == "url_rewrites:" || lower == "header_rewrites:"
+                || lower == "body_rewrites:" || lower == "scriptings:" || lower == "map_locals:"
+            {
+                egernScore += 5
+            }
+            if lower.hasPrefix("hostnames:") || lower.hasPrefix("- http_response:")
+                || lower.hasPrefix("- http_request:") || lower.hasPrefix("script_url:")
+                || lower.hasPrefix("body_required:")
+            {
+                egernScore += 3
             }
             if lower.contains(" url script-response-body ") || lower.contains(" url script-request-header ")
                 || lower.contains(" url script-request-body ") || lower.contains(" url script-response-header ")
@@ -505,6 +523,9 @@ public enum AdBlockModuleParser {
             }
         }
 
+        if egernScore > 0 && egernScore > surgeScore && egernScore > qxScore {
+            return .egern
+        }
         return qxScore > surgeScore ? .quantumultX : .surge
     }
 
@@ -518,6 +539,8 @@ public enum AdBlockModuleParser {
         switch resolved {
         case .quantumultX:
             return QuantumultXParser.parse(content: content, customArguments: customArguments)
+        case .egern:
+            return EgernModuleParser.parse(content: content, customArguments: customArguments)
         case .surge, .auto:
             return SurgeModuleParser.parse(content: content, customArguments: customArguments)
         }

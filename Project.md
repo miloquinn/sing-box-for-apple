@@ -15,12 +15,13 @@ sing-box-for-apple/
 ├── Project.md                         # 项目结构与核心文件索引（本文件）
 │
 ├── Library/                           # 核心共享框架（App 与各 Extension 共用）
-│   ├── AdBlock/                       # [新增] Surge & 圈X 去广告模块存储、解析与配置编译
+│   ├── AdBlock/                       # [新增] Surge、圈X & Egern 去广告模块存储、解析与配置编译
 │   │   ├── AdBlockModels.swift        # 统一中间表示 IR、格式自动识别与不可变运行时快照 ModuleRuntimeBundle
 │   │   ├── AdBlockModule.swift        # GRDB 模块持久化模型与文件内容读写
 │   │   ├── AdBlockModuleManager.swift # 模块 CRUD、远端订阅更新、JS 脚本本地缓存与快照打包
 │   │   ├── SurgeModuleParser.swift    # Surge .sgmodule 全语法解析器（Rule/Host/Rewrite/MapLocal/Script/MITM）
 │   │   ├── QuantumultXParser.swift    # 圈X filter/rewrite/mitm 解析器（兼容有/无节区头）
+│   │   ├── EgernModuleParser.swift    # Egern .yaml/.yml 模块解析器（零外部依赖 YAML 子集解析）
 │   │   └── ProfileModuleCompiler.swift# 纯函数式 JSON5 配置编译器（零侵入注入 L1 拦截与防环 L2 MITM 路由）
 │   ├── MITM/                          # [新增] 进程内轻量级 HTTPS MITM 引擎（#if !os(tvOS)）
 │   │   ├── X509CertificateBuilder.swift # 零依赖 CryptoKit P-256 X.509 v3 Root CA / SAN 叶证书与 .mobileconfig 生成
@@ -86,7 +87,7 @@ sing-box-for-apple/
 | 能力领域 | 关键入口文件 | 说明 |
 | :--- | :--- | :--- |
 | 隧道启动与配置编译 | [ExtensionProfile.swift](Library/Network/ExtensionProfile.swift) → [ExtensionProvider.swift](Library/Network/ExtensionProvider.swift) | App 打包原始配置与 `ModuleRuntimeBundle`；Extension 动态绑定本地端口、编译最终配置，失败自动降级原始配置 |
-| Surge / 圈X 解析 | [SurgeModuleParser.swift](Library/AdBlock/SurgeModuleParser.swift) / [QuantumultXParser.swift](Library/AdBlock/QuantumultXParser.swift) | 统一输出 `ParsedAdBlockModule` 中间表示，自动提取 `[Rule]`、`[Host]`、Rewrite、MapLocal、Script 与 `[MITM]` |
+| Surge / 圈X / Egern 解析 | [SurgeModuleParser.swift](Library/AdBlock/SurgeModuleParser.swift) / [QuantumultXParser.swift](Library/AdBlock/QuantumultXParser.swift) / [EgernModuleParser.swift](Library/AdBlock/EgernModuleParser.swift) | 统一输出 `ParsedAdBlockModule` 中间表示，自动提取 Rule/Host、Rewrite、MapLocal、Script 与 MITM |
 | 无侵入配置注入 | [ProfileModuleCompiler.swift](Library/AdBlock/ProfileModuleCompiler.swift) | 支持 JSON5；未启用模块时字节级零改动；启用 MITM 时自动注入防环逻辑规则与定向 UDP/443 QUIC 回退 |
 | 本地 HTTPS MITM | [MITMProxyServer.swift](Library/MITM/MITMProxyServer.swift) + [CertificateAuthority.swift](Library/MITM/CertificateAuthority.swift) | 单线程 NIO + BoringSSL 纯内存 TLS，未命中重写规则的流量零缓冲透传，命中 Body 重写带内存溢出保护 |
 | 重写与 JS 引擎 | [RewriteEngine.swift](Library/MITM/RewriteEngine.swift) + [ScriptRuntime.swift](Library/MITM/ScriptRuntime.swift) | 支持全部主流 reject/redirect/header/body/jq 规则及 Surge/圈X JS API（含 Protobuf `Uint8Array`） |
