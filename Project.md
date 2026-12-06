@@ -1,6 +1,6 @@
-# Origo-B (sing-box-for-apple) Project Index
+# OKbox (sing-box-for-apple) Project Index
 
-基于 `sing-box-for-apple` 的 Apple 全平台客户端（应用名 `Origo-B`，包名 `com.origo.singbox`），现已扩展支持 Surge（`.sgmodule`）与 Quantumult X（圈X）去广告模块、进程内本地 HTTPS MITM 解密/重写/JS 引擎及全量多语言（`en` / `zh-Hans` / `zh-Hant` / `ru` / `fa`）。
+基于 `sing-box-for-apple` 的 Apple 全平台客户端（应用名 `OKbox`，包名 `com.origo.singbox`），现已扩展支持 Surge（`.sgmodule`）与 Quantumult X（圈X）去广告模块、进程内本地 HTTPS MITM 解密/重写/JS 引擎及全量多语言（`en` / `zh-Hans` / `zh-Hant` / `ru` / `fa`）。
 
 ---
 

@@ -197,58 +197,58 @@
         }
       }
     },
-    "1. Export the .mobileconfig profile and save or AirDrop it to install.": {
+    "1. Tap 'Install Certificate via Browser' and allow the configuration profile download.": {
       "localizations": {
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "۱. پروفایل .mobileconfig را خروجی گرفته و ذخیره یا نصب کنید."
+            "value": "۱. روی «نصب گواهی از طریق مرورگر» بزنید و اجازه دانلود پروفایل پیکربندی را بدهید."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "1. Экспортируйте профиль .mobileconfig и сохраните или передайте его через AirDrop."
+            "value": "1. Нажмите «Установить сертификат через браузер» и разрешите загрузку профиля конфигурации."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "1. 点击导出 .mobileconfig 描述文件，通过“存储到文件”或隔空投送下载。"
+            "value": "1. 点击“通过浏览器安装证书”，在弹出提示中点击“允许”下载配置描述文件。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "1. 點擊匯出 .mobileconfig 描述檔，透過「儲存到檔案」或 AirDrop 下載。"
+            "value": "1. 點擊「透過瀏覽器安裝憑證」，在彈出提示中點擊「允許」下載配置描述檔。"
           }
         }
       }
     },
-    "2. Open Keychain Access, double-click 'Origo-B MITM Root CA', expand Trust, and set 'When using this certificate' to Always Trust.": {
+    "2. Open Keychain Access, double-click 'OKbox MITM Root CA', expand Trust, and set 'When using this certificate' to Always Trust.": {
       "localizations": {
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "۲. در Keychain Access روی Origo-B MITM Root CA دوبار کلیک کرده و در بخش Trust گزینه Always Trust را انتخاب کنید."
+            "value": "۲. در Keychain Access روی OKbox MITM Root CA دوبار کلیک کرده و در بخش Trust گزینه Always Trust را انتخاب کنید."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "2. В Связке ключей откройте «Origo-B MITM Root CA», раскройте «Доверие» и выберите «Всегда доверять»."
+            "value": "2. В Связке ключей откройте «OKbox MITM Root CA», раскройте «Доверие» и выберите «Всегда доверять»."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "2. 在“钥匙串访问”中双击 Origo-B MITM Root CA，展开“信任”并将“使用此证书时”设为“始终信任”。"
+            "value": "2. 在“钥匙串访问”中双击 OKbox MITM Root CA，展开“信任”并将“使用此证书时”设为“始终信任”。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "2. 在「鑰匙圈存取」中按兩下 Origo-B MITM Root CA，展開「信任」並將「使用此憑證時」設為「永遠信任」。"
+            "value": "2. 在「鑰匙圈存取」中按兩下 OKbox MITM Root CA，展開「信任」並將「使用此憑證時」設為「永遠信任」。"
           }
         }
       }
@@ -281,30 +281,30 @@
         }
       }
     },
-    "3. Open Settings → General → About → Certificate Trust Settings and enable full trust for Origo-B MITM Root CA.": {
+    "3. Open Settings → General → About → Certificate Trust Settings and enable full trust for OKbox MITM Root CA.": {
       "localizations": {
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "۳. به Settings → General → About → Certificate Trust Settings رفته و اعتماد کامل را برای Origo-B MITM Root CA فعال کنید."
+            "value": "۳. به Settings → General → About → Certificate Trust Settings رفته و اعتماد کامل را برای OKbox MITM Root CA فعال کنید."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "3. Откройте Настройки → Основные → Об этом устройстве → Доверие сертификатам и включите полное доверие для Origo-B MITM Root CA."
+            "value": "3. Откройте Настройки → Основные → Об этом устройстве → Доверие сертификатам и включите полное доверие для OKbox MITM Root CA."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "3. 打开系统 设置 → 通用 → 关于本机 → 证书信任设置，为 Origo-B MITM Root CA 开启完全信任。"
+            "value": "3. 打开系统 设置 → 通用 → 关于本机 → 证书信任设置，为 OKbox MITM Root CA 开启完全信任。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "3. 開啟系統 設定 → 一般 → 關於本機 → 憑證信任設定，為 Origo-B MITM Root CA 開啟完全信任。"
+            "value": "3. 開啟系統 設定 → 一般 → 關於本機 → 憑證信任設定，為 OKbox MITM Root CA 開啟完全信任。"
           }
         }
       }
@@ -7474,6 +7474,34 @@
           "stringUnit": {
             "state": "translated",
             "value": "安裝與匯出"
+          }
+        }
+      }
+    },
+    "Install Certificate via Browser": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "نصب گواهی از طریق مرورگر"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Установить сертификат через браузер"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过浏览器安装证书"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "透過瀏覽器安裝憑證"
           }
         }
       }

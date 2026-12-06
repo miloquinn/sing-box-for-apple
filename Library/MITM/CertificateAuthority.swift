@@ -1,6 +1,7 @@
 #if !os(tvOS)
     import CryptoKit
     import Foundation
+    import Network
     import Security
 
     /// Manages persistent storage, export, and system trust evaluation of the local MITM Root CA on the App side.
@@ -25,7 +26,7 @@
         }
 
         @discardableResult
-        public static func ensureCredentials(commonName: String = "Origo-B MITM Root CA") throws -> MITMCACredentials {
+        public static func ensureCredentials(commonName: String = "OKbox MITM Root CA") throws -> MITMCACredentials {
             if let existing = loadCredentials() {
                 return existing
             }
@@ -33,7 +34,7 @@
         }
 
         @discardableResult
-        public static func regenerateCredentials(commonName: String = "Origo-B MITM Root CA") throws -> MITMCACredentials {
+        public static func regenerateCredentials(commonName: String = "OKbox MITM Root CA") throws -> MITMCACredentials {
             let credentials = try X509CertificateBuilder.createRootCA(commonName: commonName)
             try saveCredentials(credentials)
             return credentials
@@ -81,7 +82,7 @@
 
         public static func evaluateSystemTrust(for credentials: MITMCACredentials) -> Bool {
             do {
-                let testHost = "trust-check.origo-b.local"
+                let testHost = "trust-check.okbox.local"
                 let caKey = try P256.Signing.PrivateKey(rawRepresentation: credentials.privateKeyRaw)
                 let leafKey = try P256.Signing.PrivateKey(rawRepresentation: credentials.leafPrivateKeyRaw)
                 let (leafDER, _) = try X509CertificateBuilder.createLeafCertificate(
@@ -111,7 +112,7 @@
 
         public static func exportDERFile() throws -> URL {
             let creds = try ensureCredentials()
-            let exportURL = FilePath.cacheDirectory.appendingPathComponent("Origo-B-MITM-CA.cer")
+            let exportURL = FilePath.cacheDirectory.appendingPathComponent("OKbox-MITM-CA.cer")
             try FileManager.default.createDirectory(at: FilePath.cacheDirectory, withIntermediateDirectories: true)
             try creds.certificateDER.write(to: exportURL, options: .atomic)
             return exportURL
@@ -120,22 +121,172 @@
         public static func exportPEMFile() throws -> URL {
             let creds = try ensureCredentials()
             let pem = X509CertificateBuilder.pemEncodeCertificate(creds.certificateDER)
-            let exportURL = FilePath.cacheDirectory.appendingPathComponent("Origo-B-MITM-CA.pem")
+            let exportURL = FilePath.cacheDirectory.appendingPathComponent("OKbox-MITM-CA.pem")
             try FileManager.default.createDirectory(at: FilePath.cacheDirectory, withIntermediateDirectories: true)
             try Data(pem.utf8).write(to: exportURL, options: .atomic)
             return exportURL
         }
 
-        public static func exportMobileConfigFile() throws -> URL {
+        public static func mobileConfigData() throws -> Data {
             let creds = try ensureCredentials()
-            let profileData = X509CertificateBuilder.generateMobileConfig(
+            return X509CertificateBuilder.generateMobileConfig(
                 caCertDER: creds.certificateDER,
                 displayName: creds.commonName
             )
-            let exportURL = FilePath.cacheDirectory.appendingPathComponent("Origo-B-MITM-CA.mobileconfig")
+        }
+
+        public static func exportMobileConfigFile() throws -> URL {
+            let profileData = try mobileConfigData()
+            let exportURL = FilePath.cacheDirectory.appendingPathComponent("OKbox-MITM-CA.mobileconfig")
             try FileManager.default.createDirectory(at: FilePath.cacheDirectory, withIntermediateDirectories: true)
             try profileData.write(to: exportURL, options: .atomic)
             return exportURL
+        }
+    }
+
+    /// Ephemeral loopback HTTP server used on iOS to serve `.mobileconfig` directly to Safari
+    /// so users can download and install the MITM Root CA without saving through the Files app.
+    public final class MITMCertificateInstallServer: @unchecked Sendable {
+        public static let shared = MITMCertificateInstallServer()
+
+        private let queue = DispatchQueue(label: "com.origo.singbox.mitm.cert-server")
+        private var listener: NWListener?
+        private var stopWorkItem: DispatchWorkItem?
+
+        private init() {}
+
+        public func start(
+            mobileConfigData: Data,
+            filename: String = "OKbox-MITM-CA.mobileconfig",
+            idleTimeout: TimeInterval = 30
+        ) async throws -> URL {
+            let safeFilename = filename.replacingOccurrences(of: "\"", with: "")
+            return try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    self.stopLocked()
+
+                    let parameters = NWParameters.tcp
+                    parameters.allowLocalEndpointReuse = true
+                    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+
+                    let newListener: NWListener
+                    do {
+                        newListener = try NWListener(using: parameters)
+                    } catch {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+
+                    var resumed = false
+                    self.listener = newListener
+
+                    newListener.newConnectionHandler = { [weak self] connection in
+                        self?.handleConnection(connection, data: mobileConfigData, filename: safeFilename)
+                    }
+
+                    newListener.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            guard !resumed else { return }
+                            if let port = newListener.port?.rawValue, port != 0,
+                               let url = URL(string: "http://127.0.0.1:\(port)/\(safeFilename)")
+                            {
+                                resumed = true
+                                self.scheduleStopLocked(after: idleTimeout)
+                                continuation.resume(returning: url)
+                            } else {
+                                resumed = true
+                                self.stopLocked()
+                                continuation.resume(throwing: NSError(
+                                    domain: "MITMCertificateInstallServer",
+                                    code: -1,
+                                    userInfo: [NSLocalizedDescriptionKey: "Local certificate server failed to bind an ephemeral port."]
+                                ))
+                            }
+                        case .failed(let error):
+                            guard !resumed else { return }
+                            resumed = true
+                            self.stopLocked()
+                            continuation.resume(throwing: error)
+                        case .cancelled:
+                            guard !resumed else { return }
+                            resumed = true
+                            continuation.resume(throwing: CancellationError())
+                        default:
+                            break
+                        }
+                    }
+
+                    newListener.start(queue: self.queue)
+                }
+            }
+        }
+
+        public func stop() {
+            queue.async {
+                self.stopLocked()
+            }
+        }
+
+        private func scheduleStopLocked(after delay: TimeInterval) {
+            stopWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.stopLocked()
+            }
+            stopWorkItem = item
+            queue.asyncAfter(deadline: .now() + max(5, delay), execute: item)
+        }
+
+        private func stopLocked() {
+            stopWorkItem?.cancel()
+            stopWorkItem = nil
+            listener?.stateUpdateHandler = nil
+            listener?.newConnectionHandler = nil
+            listener?.cancel()
+            listener = nil
+        }
+
+        private func handleConnection(_ connection: NWConnection, data: Data, filename: String) {
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { content, _, _, error in
+                if error != nil {
+                    connection.cancel()
+                    return
+                }
+
+                let requestText = content.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let firstLine = requestText.components(separatedBy: "\r\n").first ?? ""
+                let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
+                let method = parts.first.map(String.init)?.uppercased() ?? "GET"
+                let path = parts.dropFirst().first.map(String.init) ?? "/"
+
+                let response: Data
+                if path == "/favicon.ico" {
+                    let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    response = Data(header.utf8)
+                } else {
+                    let header = [
+                        "HTTP/1.1 200 OK",
+                        "Content-Type: application/x-apple-aspen-config",
+                        "Content-Disposition: attachment; filename=\"\(filename)\"",
+                        "Content-Length: \(data.count)",
+                        "Cache-Control: no-store, no-cache, must-revalidate",
+                        "Connection: close",
+                        "",
+                        "",
+                    ].joined(separator: "\r\n")
+                    var packet = Data(header.utf8)
+                    if method != "HEAD" {
+                        packet.append(data)
+                    }
+                    response = packet
+                }
+
+                connection.send(content: response, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            }
         }
     }
 

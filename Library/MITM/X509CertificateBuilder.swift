@@ -25,8 +25,8 @@
         // MARK: - Public Builders
 
         public static func createRootCA(
-            commonName: String = "Origo-B MITM Root CA",
-            organization: String = "Origo-B",
+            commonName: String = "OKbox MITM Root CA",
+            organization: String = "OKbox",
             validityYears: Int = 10
         ) throws -> MITMCACredentials {
             let caKey = P256.Signing.PrivateKey()
@@ -84,7 +84,7 @@
             leafPublicKey: P256.Signing.PublicKey,
             caCertDER: [UInt8]? = nil,
             caCommonName: String,
-            caOrganization: String = "Origo-B",
+            caOrganization: String = "OKbox",
             caPrivateKey: P256.Signing.PrivateKey
         ) throws -> (certificateDER: [UInt8], notAfter: Date) {
             let cleanHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -160,13 +160,13 @@
                 <array>
                     <dict>
                         <key>PayloadCertificateFileName</key>
-                        <string>origo-b-mitm-ca.cer</string>
+                        <string>okbox-mitm-ca.cer</string>
                         <key>PayloadContent</key>
                         <data>
             \(certBase64)
                         </data>
                         <key>PayloadDescription</key>
-                        <string>Root CA certificate for local HTTPS MITM ad-blocking in Origo-B.</string>
+                        <string>Root CA certificate for local HTTPS MITM ad-blocking in OKbox.</string>
                         <key>PayloadDisplayName</key>
                         <string>\(escapedName)</string>
                         <key>PayloadIdentifier</key>
@@ -180,7 +180,7 @@
                     </dict>
                 </array>
                 <key>PayloadDescription</key>
-                <string>Installs the locally generated Origo-B MITM Root CA. After installing, enable full trust in Settings &gt; General &gt; About &gt; Certificate Trust Settings.</string>
+                <string>Installs the locally generated OKbox MITM Root CA. After installing, enable full trust in Settings &gt; General &gt; About &gt; Certificate Trust Settings.</string>
                 <key>PayloadDisplayName</key>
                 <string>\(escapedName)</string>
                 <key>PayloadIdentifier</key>

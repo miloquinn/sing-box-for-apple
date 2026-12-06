@@ -8,7 +8,7 @@ public enum Variant {
         public static let useSystemExtension = false
     #endif
 
-    public static let applicationName = "Origo-B"
+    public static let applicationName = "OKbox"
 
     public static let isBeta = LibboxVersion().contains("-")
 

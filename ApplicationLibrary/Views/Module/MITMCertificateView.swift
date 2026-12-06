@@ -18,6 +18,10 @@
         @State private var isCheckingTrust = false
         @State private var copiedFingerprint = false
         @State private var showInstructions = false
+        @State private var isOpeningInstaller = false
+        #if os(iOS)
+            @State private var installBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+        #endif
         @State private var alert: AlertState?
 
         public init(onChange: @escaping () -> Void = {}) {
@@ -78,11 +82,19 @@
                     // Export Actions
                     Section("Install & Export") {
                         #if os(iOS)
-                            ShareButtonCompat($alert) {
-                                Label("Export Install Profile (.mobileconfig)", systemImage: "square.and.arrow.up")
-                            } itemURL: {
-                                try CertificateAuthorityStore.exportMobileConfigFile()
+                            Button {
+                                Task { await installProfileViaBrowser() }
+                            } label: {
+                                if isOpeningInstaller {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                        Text("Install Certificate via Browser")
+                                    }
+                                } else {
+                                    Label("Install Certificate via Browser", systemImage: "safari")
+                                }
                             }
+                            .disabled(isOpeningInstaller)
                         #endif
 
                         ShareButtonCompat($alert) {
@@ -166,12 +178,12 @@
         private var instructionsList: some View {
             VStack(alignment: .leading, spacing: 10) {
                 #if os(iOS)
-                    Text("1. Export the .mobileconfig profile and save or AirDrop it to install.")
+                    Text("1. Tap 'Install Certificate via Browser' and allow the configuration profile download.")
                     Text("2. Open Settings → General → VPN & Device Management to install the profile.")
-                    Text("3. Open Settings → General → About → Certificate Trust Settings and enable full trust for Origo-B MITM Root CA.")
+                    Text("3. Open Settings → General → About → Certificate Trust Settings and enable full trust for OKbox MITM Root CA.")
                 #elseif os(macOS)
                     Text("1. Export the .cer certificate and double-click to add it to Keychain Access.")
-                    Text("2. Open Keychain Access, double-click 'Origo-B MITM Root CA', expand Trust, and set 'When using this certificate' to Always Trust.")
+                    Text("2. Open Keychain Access, double-click 'OKbox MITM Root CA', expand Trust, and set 'When using this certificate' to Always Trust.")
                 #endif
             }
             .font(.subheadline)
@@ -270,6 +282,63 @@
                 alert = AlertState(action: "regenerate Root CA", error: error)
             }
         }
+
+        #if os(iOS)
+            private func installProfileViaBrowser() async {
+                guard !isOpeningInstaller else { return }
+                isOpeningInstaller = true
+                defer { isOpeningInstaller = false }
+
+                endInstallBackgroundTask()
+                installBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "OKboxMITMCertInstall") {
+                    MITMCertificateInstallServer.shared.stop()
+                    Task { @MainActor in
+                        endInstallBackgroundTask()
+                    }
+                }
+
+                do {
+                    let profileData = try await BlockingIO.run {
+                        try CertificateAuthorityStore.mobileConfigData()
+                    }
+                    let installURL = try await MITMCertificateInstallServer.shared.start(
+                        mobileConfigData: profileData,
+                        filename: "OKbox-MITM-CA.mobileconfig",
+                        idleTimeout: 30
+                    )
+                    let opened = await UIApplication.shared.open(installURL)
+                    if !opened {
+                        MITMCertificateInstallServer.shared.stop()
+                        endInstallBackgroundTask()
+                        alert = AlertState(
+                            action: "open browser installer",
+                            error: NSError(
+                                domain: "MITMCertificateView",
+                                code: -1,
+                                userInfo: [NSLocalizedDescriptionKey: String(localized: "Unable to open Safari to download the certificate profile.")]
+                            )
+                        )
+                        return
+                    }
+
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 28_000_000_000)
+                        endInstallBackgroundTask()
+                    }
+                } catch {
+                    MITMCertificateInstallServer.shared.stop()
+                    endInstallBackgroundTask()
+                    alert = AlertState(action: "start certificate installer", error: error)
+                }
+            }
+
+            private func endInstallBackgroundTask() {
+                if installBackgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(installBackgroundTask)
+                    installBackgroundTask = .invalid
+                }
+            }
+        #endif
 
         private func copyFingerprint(_ text: String) {
             #if canImport(UIKit)
