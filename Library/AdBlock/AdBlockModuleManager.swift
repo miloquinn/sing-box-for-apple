@@ -77,10 +77,13 @@ public enum AdBlockModuleManager {
         remoteURL: String? = nil
     ) async throws -> AdBlockModule {
         let fileNameHint = remoteURL.flatMap { URL(string: $0)?.lastPathComponent }
-        let resolvedFormat = format == .auto
-            ? AdBlockModuleParser.detectFormat(content: content, fileName: fileNameHint)
-            : format
-        let parsed = AdBlockModuleParser.parse(content: content, format: resolvedFormat, fileName: fileNameHint)
+        let (resolvedFormat, parsed) = await BlockingIO.run {
+            let resolved = format == .auto
+                ? AdBlockModuleParser.detectFormat(content: content, fileName: fileNameHint)
+                : format
+            let result = AdBlockModuleParser.parse(content: content, format: resolved, fileName: fileNameHint)
+            return (resolved, result)
+        }
 
         let effectiveName: String
         if let custom = name?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -111,8 +114,13 @@ public enum AdBlockModuleManager {
         try await module.writeContentAsync(content)
         try await create(module)
 
-        // Pre-fetch referenced remote JS scripts in the background (best-effort so import never fails on a single flaky script).
-        await cacheScripts(for: parsed.scripts)
+        // Pre-fetch referenced remote JS scripts in the background so large modules finish importing immediately.
+        let scripts = parsed.scripts
+        if !scripts.isEmpty {
+            Task.detached(priority: .utility) {
+                await cacheScripts(for: scripts)
+            }
+        }
 
         return module
     }
@@ -144,7 +152,10 @@ public enum AdBlockModuleManager {
         }
         let content = try await fetchText(urlString: urlString)
         let fileNameHint = URL(string: urlString)?.lastPathComponent
-        let parsed = AdBlockModuleParser.parse(content: content, format: module.format, fileName: fileNameHint)
+        let moduleFormat = module.format
+        let parsed = await BlockingIO.run {
+            AdBlockModuleParser.parse(content: content, format: moduleFormat, fileName: fileNameHint)
+        }
 
         try await module.writeContentAsync(content)
         await MainActor.run {
@@ -154,7 +165,13 @@ public enum AdBlockModuleManager {
             module.lastUpdated = Date()
         }
         try await update(module)
-        await cacheScripts(for: parsed.scripts, forceRefresh: true)
+
+        let scripts = parsed.scripts
+        if !scripts.isEmpty {
+            Task.detached(priority: .utility) {
+                await cacheScripts(for: scripts, forceRefresh: true)
+            }
+        }
     }
 
     public nonisolated static func updateAllRemoteModules() async throws -> Int {
@@ -180,25 +197,46 @@ public enum AdBlockModuleManager {
     }
 
     public nonisolated static func cacheScripts(for scripts: [AdBlockScriptRule], forceRefresh: Bool = false) async {
-        let uniqueURLs = Array(Set(scripts.map(\.scriptURL))).filter { !$0.isEmpty }
+        let uniqueURLs = Array(Set(scripts.map(\.scriptURL))).filter {
+            $0.hasPrefix("http://") || $0.hasPrefix("https://")
+        }
         guard !uniqueURLs.isEmpty else { return }
 
         try? FileManager.default.createDirectory(at: scriptsCacheDirectory, withIntermediateDirectories: true)
 
-        for scriptURL in uniqueURLs {
-            let cacheFile = scriptCacheURL(for: scriptURL)
-            if !forceRefresh, FileManager.default.fileExists(atPath: cacheFile.path) {
-                continue
-            }
-            guard scriptURL.hasPrefix("http://") || scriptURL.hasPrefix("https://") else { continue }
-            do {
-                let source = try await fetchText(urlString: scriptURL)
-                try await BlockingIO.run {
-                    try source.write(to: cacheFile, atomically: true, encoding: .utf8)
+        let pendingURLs = uniqueURLs.filter { scriptURL in
+            if forceRefresh { return true }
+            return !FileManager.default.fileExists(atPath: scriptCacheURL(for: scriptURL).path)
+        }
+        guard !pendingURLs.isEmpty else { return }
+
+        let maxConcurrency = 8
+        await withTaskGroup(of: Void.self) { group in
+            var iterator = pendingURLs.makeIterator()
+            for _ in 0 ..< min(maxConcurrency, pendingURLs.count) {
+                guard let url = iterator.next() else { break }
+                group.addTask {
+                    await downloadAndCacheScript(urlString: url)
                 }
-            } catch {
-                logger.warning("cache script \(scriptURL, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
+            while await group.next() != nil {
+                guard let nextURL = iterator.next() else { continue }
+                group.addTask {
+                    await downloadAndCacheScript(urlString: nextURL)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func downloadAndCacheScript(urlString: String) async {
+        let cacheFile = scriptCacheURL(for: urlString)
+        do {
+            let source = try await fetchText(urlString: urlString, timeout: 12, allowLibboxFallback: false)
+            try await BlockingIO.run {
+                try source.write(to: cacheFile, atomically: true, encoding: .utf8)
+            }
+        } catch {
+            logger.warning("cache script \(urlString, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -302,17 +340,30 @@ public enum AdBlockModuleManager {
 
     // MARK: - Networking Helper
 
-    private nonisolated static func fetchText(urlString: String) async throws -> String {
+    private static let moduleURLSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        config.httpMaximumConnectionsPerHost = 8
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    private nonisolated static func fetchText(
+        urlString: String,
+        timeout: TimeInterval = 20,
+        allowLibboxFallback: Bool = true
+    ) async throws -> String {
+        guard let url = URL(string: urlString) else {
+            throw NSError(domain: "AdBlockModuleManager", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid URL: \(urlString)",
+            ])
+        }
+
         do {
-            return try await HTTPClient.getStringAsync(urlString)
-        } catch {
-            // Fallback to URLSession when Libbox HTTPClient is unavailable or direct system proxy is preferred
-            guard let url = URL(string: urlString) else {
-                throw error
-            }
-            var request = URLRequest(url: url, timeoutInterval: 20)
-            request.setValue("sing-box-for-apple", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+            request.setValue(Variant.applicationName, forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await moduleURLSession.data(for: request)
             if let http = response as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
                 throw NSError(domain: "AdBlockModuleManager", code: http.statusCode, userInfo: [
                     NSLocalizedDescriptionKey: "HTTP \(http.statusCode) while fetching \(urlString)",
@@ -324,6 +375,12 @@ public enum AdBlockModuleManager {
                 ])
             }
             return text
+        } catch {
+            if error is CancellationError || !allowLibboxFallback {
+                throw error
+            }
+            // Fall back to Libbox HTTPClient when URLSession fails (e.g., proxy-only tunnel path)
+            return try await HTTPClient.getStringAsync(urlString)
         }
     }
 }

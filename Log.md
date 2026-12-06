@@ -10,6 +10,9 @@
   - 新增 `MITMCertificateInstallServer`（基于 `Network` 框架的临时回环 HTTP 服务 `127.0.0.1:<随机端口>`），返回 `Content-Type: application/x-apple-aspen-config` 响应头，并在拉起 Safari 前申请 `UIApplication.beginBackgroundTask` 保活（空闲 30 秒自动关闭）。
   - iOS 端“安装与导出”主按钮改为“通过浏览器安装证书”，点击直接跳转 Safari 触发系统配置描述文件下载弹窗，无需先保存到“文件”App；随后按系统指引进入“设置 → 通用 → VPN 与设备管理”安装并在“证书信任设置”开启完全信任即可。
   - 若设备本地保留了旧版 `Origo-B` 未信任的持久化 Root CA 凭据，在刷新信任状态或拉起浏览器安装时会自动迁移重签为 `OKbox MITM Root CA`，并将 `.mobileconfig` 的 `PayloadIdentifier` 统一更新为 `com.okbox.mitm.*`。
+- **大型远端去广告模块导入卡死修复（`AdBlockModuleManager.swift`、`ImportModuleView.swift`）**：
+  - 修复导入含上百个外链脚本的大型模块（如 `blockAds.module` 含 9,273 行 / 221 条 `script-path`）时长时间卡在加载状态的根因：将模块格式探测与解析移入 `BlockingIO.run`，导入/更新主文件入库后立即返回并关闭导入弹窗；外链 JS 改由后台 `Task.detached` 通过带 12~25 秒硬超时且 `withTaskGroup` 并发上限为 8 的 `URLSession` 异步缓存（避免无超时串行阻塞）。
+  - `ImportModuleView` 在导入加载期间保留“取消”按钮可用，支持随时取消并关闭。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 

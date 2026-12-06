@@ -33,6 +33,7 @@ public struct ImportModuleView: View {
     @State private var urlString = ""
     @State private var contentText = ""
     @State private var isImporting = false
+    @State private var importTask: Task<Void, Never>?
     @State private var showFileImporter = false
     @State private var alert: AlertState?
 
@@ -132,16 +133,17 @@ public struct ImportModuleView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        importTask?.cancel()
+                        importTask = nil
                         dismiss()
                     }
-                    .disabled(isImporting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isImporting {
                         ProgressView()
                     } else {
                         Button("Import") {
-                            Task { await performImport() }
+                            importTask = Task { await performImport() }
                         }
                         .disabled(!canImport)
                     }
@@ -209,7 +211,10 @@ public struct ImportModuleView: View {
 
     private func performImport() async {
         isImporting = true
-        defer { isImporting = false }
+        defer {
+            isImporting = false
+            importTask = nil
+        }
 
         do {
             switch source {
@@ -229,7 +234,10 @@ public struct ImportModuleView: View {
             }
             onImported()
             dismiss()
+        } catch is CancellationError {
+            return
         } catch {
+            if Task.isCancelled { return }
             alert = AlertState(action: "import module", error: error)
         }
     }
