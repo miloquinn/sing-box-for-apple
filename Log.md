@@ -28,6 +28,7 @@
 - **消除 45MB OOM 重置卡顿与 Surge 脚本误判（`ScriptRuntime.swift`、`MITMProxyServer.swift`、`RewriteEngine.swift`）**：
   - 移除 JS 桥接注入的 `$prefs` / `$notify` / `$task` 全局对象（防止如 `bilibili.protobuf` 等 Surge 脚本误判处于 Quantumult X 环境报错超时），并将 iOS 端 JS 执行等待超时上限收紧至 4 秒。
   - 将 `MITMProxyServer` 上游回源 TLS 上下文改为全局单实例复用（不再每次 HTTPS 请求新建 `NIOSSLContext` 造成 BoringSSL 原生内存暴涨触发 45MB `oom-killer` 断网重连），iOS 端 `SSLContextCache` 上限下调至 16，单响应缓冲上限调整为 1 MB。
+  - `ScriptRuntime` 改为在串行队列内复用单个 `JSVirtualMachine` 并于每次执行结束显式调用 `JSGarbageCollect`（消除每请求新建 VM 带来的 ~4-8MB WebKit `bmalloc` 堆膨胀），同时将 iOS `SSLContextCache` 进一步收紧至 8、响应体缓冲上限收紧至 512 KB。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 

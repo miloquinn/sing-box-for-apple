@@ -17,6 +17,7 @@
     /// - Strict timeout guard so buggy/infinite scripts never hang a connection.
     public final class ScriptRuntime: @unchecked Sendable {
         private let executionQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.js", qos: .userInitiated)
+        private var sharedVM: JSVirtualMachine?
         private let storeLock = NSLock()
         private var kvStore: [String: String] = [:]
         private let storeFileURL: URL?
@@ -43,6 +44,15 @@
             }
         }
 
+        private func ensureVirtualMachine() -> JSVirtualMachine? {
+            if let vm = sharedVM {
+                return vm
+            }
+            let vm = JSVirtualMachine()
+            sharedVM = vm
+            return vm
+        }
+
         // MARK: - Request Script
 
         public func executeRequestScript(
@@ -62,8 +72,11 @@
             source: String,
             request: MITMHTTPRequest
         ) -> ScriptRequestOutcome {
-            guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
+            guard let vm = ensureVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
                 return .passthrough
+            }
+            defer {
+                JSGarbageCollect(ctx.jsGlobalContextRef)
             }
 
             let semaphore = DispatchSemaphore(value: 0)
@@ -207,8 +220,11 @@
             request: MITMHTTPRequest,
             response: MITMHTTPResponse
         ) -> MITMHTTPResponse? {
-            guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
+            guard let vm = ensureVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
                 return nil
+            }
+            defer {
+                JSGarbageCollect(ctx.jsGlobalContextRef)
             }
 
             let semaphore = DispatchSemaphore(value: 0)

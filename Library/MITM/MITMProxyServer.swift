@@ -171,7 +171,7 @@
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
         #if os(iOS)
-            private let sslContextCache = SSLContextCache(maxEntries: 16)
+            private let sslContextCache = SSLContextCache(maxEntries: 8)
         #else
             private let sslContextCache = SSLContextCache(maxEntries: 128)
         #endif
