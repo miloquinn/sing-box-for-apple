@@ -185,16 +185,38 @@ public enum SurgeModuleParser {
                 result.rules.append(AdBlockRuleEntry(kind: .domainRegex, value: regex, action: action))
             }
         case "IP-CIDR":
-            if !value.isEmpty {
-                result.rules.append(AdBlockRuleEntry(kind: .ipCIDR, value: value, action: action))
+            if let normalized = normalizeIPCIDR(value, isIPv6: false) {
+                result.rules.append(AdBlockRuleEntry(kind: .ipCIDR, value: normalized, action: action))
             }
         case "IP-CIDR6", "IP6-CIDR":
-            if !value.isEmpty {
-                result.rules.append(AdBlockRuleEntry(kind: .ipCIDR6, value: value, action: action))
+            if let normalized = normalizeIPCIDR(value, isIPv6: true) {
+                result.rules.append(AdBlockRuleEntry(kind: .ipCIDR6, value: normalized, action: action))
             }
         default:
             break
         }
+    }
+
+    private static func normalizeIPCIDR(_ raw: String, isIPv6: Bool) -> String? {
+        let firstArg = raw.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            .first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let parts = firstArg.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let ip = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        let prefixStr = String(parts[1]).trimmingCharacters(in: .whitespaces)
+        guard !ip.isEmpty, let prefix = Int(prefixStr) else { return nil }
+
+        if isIPv6 {
+            guard prefix >= 0, prefix <= 128 else { return nil }
+            var addr6 = in6_addr()
+            guard ip.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else { return nil }
+        } else {
+            guard prefix >= 0, prefix <= 32 else { return nil }
+            var addr4 = in_addr()
+            guard ip.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 else { return nil }
+        }
+        return "\(ip)/\(prefix)"
     }
 
     private static func parseSimpleANDRule(_ line: String) -> AdBlockRuleEntry? {
@@ -203,6 +225,12 @@ public enum SurgeModuleParser {
         guard let action = mapRulePolicy(policy) else { return nil }
 
         let body = String(line[..<lastComma])
+        let upperBody = body.uppercased()
+        // Reject nested NOT/OR boolean trees since flat AdBlockRuleEntry only represents a single matcher + optional proto/port.
+        if upperBody.contains("NOT,") || upperBody.contains("OR,") || upperBody.contains("NOT(") || upperBody.contains("OR(") {
+            return nil
+        }
+
         // Extract inner clauses like (DOMAIN-SUFFIX,example.com) and (PROTOCOL,UDP) or (DEST-PORT,443)
         guard let regex = try? NSRegularExpression(pattern: #"\(([A-Z0-9-]+)\s*,\s*([^()]+)\)"#, options: [.caseInsensitive]) else {
             return nil
@@ -221,32 +249,42 @@ public enum SurgeModuleParser {
             else { continue }
             let key = body[r1].trimmingCharacters(in: .whitespaces).uppercased()
             let val = body[r2].trimmingCharacters(in: .whitespaces)
+            let firstArg = val.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+                .first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+
             switch key {
             case "DOMAIN":
+                guard kind == nil, !firstArg.isEmpty else { return nil }
                 kind = .domain
-                value = val.lowercased()
+                value = firstArg.lowercased()
             case "DOMAIN-SUFFIX":
+                guard kind == nil, !firstArg.isEmpty else { return nil }
                 kind = .domainSuffix
-                value = val.lowercased()
+                value = firstArg.lowercased()
             case "DOMAIN-KEYWORD":
+                guard kind == nil, !firstArg.isEmpty else { return nil }
                 kind = .domainKeyword
-                value = val.lowercased()
+                value = firstArg.lowercased()
             case "DOMAIN-REGEX":
+                guard kind == nil, !firstArg.isEmpty else { return nil }
                 kind = .domainRegex
-                value = val
+                value = firstArg
             case "IP-CIDR":
+                guard kind == nil, let normalized = normalizeIPCIDR(firstArg, isIPv6: false) else { return nil }
                 kind = .ipCIDR
-                value = val
-            case "IP-CIDR6":
+                value = normalized
+            case "IP-CIDR6", "IP6-CIDR":
+                guard kind == nil, let normalized = normalizeIPCIDR(firstArg, isIPv6: true) else { return nil }
                 kind = .ipCIDR6
-                value = val
+                value = normalized
             case "PROTOCOL":
-                let lower = val.lowercased()
+                let lower = firstArg.lowercased()
                 if lower == "udp" || lower == "tcp" || lower == "quic" {
                     proto = lower
                 }
             case "DEST-PORT":
-                if let p = Int(val), p > 0, p <= 65535 {
+                if let p = Int(firstArg), p > 0, p <= 65535 {
                     port = p
                 }
             default:

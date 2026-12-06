@@ -13,6 +13,9 @@
 - **大型远端去广告模块导入卡死修复（`AdBlockModuleManager.swift`、`ImportModuleView.swift`）**：
   - 修复导入含上百个外链脚本的大型模块（如 `blockAds.module` 含 9,273 行 / 221 条 `script-path`）时长时间卡在加载状态的根因：将模块格式探测与解析移入 `BlockingIO.run`，导入/更新主文件入库后立即返回并关闭导入弹窗；外链 JS 改由后台 `Task.detached` 通过带 12~25 秒硬超时且 `withTaskGroup` 并发上限为 8 的 `URLSession` 异步缓存（避免无超时串行阻塞）。
   - `ImportModuleView` 在导入加载期间保留“取消”按钮可用，支持随时取消并关闭。
+- **`SurgeModuleParser` 规则参数与复合 `AND` 规则校验修复（`SurgeModuleParser.swift`）**：
+  - 新增 `normalizeIPCIDR(_:isIPv6:)` 剥离 `IP-CIDR` / `IP-CIDR6` 尾部附带的 Surge 选项（如 `,no-resolve`）并基于 `inet_pton` 验证 IP 与掩码合法性，修复 sing-box 配置解析报 `bad bits after slash: "32,no-resolve"` 导致自动降级的问题。
+  - `parseSimpleANDRule` 新增对嵌套 `NOT` / `OR` 及多目标条件组合的拒绝保护，防止将 `AND,((DOMAIN-KEYWORD,...),(DOMAIN-SUFFIX,...))` 误覆盖成整站域名封锁。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 
