@@ -73,6 +73,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                 let counters = server.statsSnapshot()
                 status.interceptedRequestCount = counters.intercepted
                 status.rewrittenOrBlockedCount = counters.rewrittenOrBlocked
+                status.appRecords = counters.appRecords
             }
         #endif
         stateLock.unlock()
@@ -477,14 +478,14 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
         let options = LibboxOverrideOptions()
         do {
-            try commandServer.startOrReloadService(effectiveConfig, options: options)
+            try startOrReloadWithCacheRetry(commandServer, config: effectiveConfig, options: options)
         } catch {
             if didModify {
                 stopMITMProxy()
                 setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
                 writeMessage("(adblock) compiled config failed to start (\(error.localizedDescription)), falling back to original profile", level: .warn)
                 do {
-                    try commandServer.startOrReloadService(rawConfigContent, options: options)
+                    try startOrReloadWithCacheRetry(commandServer, config: rawConfigContent, options: options)
                 } catch let fallbackError {
                     throw ExtensionStartupError("(packet-tunnel) error: start service: \(fallbackError.localizedDescription)")
                 }
@@ -502,6 +503,28 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #endif
     }
 
+    private func startOrReloadWithCacheRetry(
+        _ server: LibboxCommandServer,
+        config: String,
+        options: LibboxOverrideOptions
+    ) throws {
+        let maxAttempts = 4
+        for attempt in 1 ... maxAttempts {
+            do {
+                try server.startOrReloadService(config, options: options)
+                return
+            } catch {
+                let message = error.localizedDescription.lowercased()
+                if attempt < maxAttempts, message.contains("cache-file"), message.contains("timeout") {
+                    writeMessage("(packet-tunnel) cache-file lock busy (attempt \(attempt)/\(maxAttempts)), retrying...", level: .warn)
+                    Thread.sleep(forTimeInterval: 0.6)
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
     #if os(macOS)
 
         class stubLocationDelegate: NSObject, CLLocationManagerDelegate {
@@ -515,13 +538,13 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     #endif
 
     func stopService() {
-        stopMITMProxy()
         setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
         do {
             try commandServer?.closeService()
         } catch {
             writeMessage("(packet-tunnel) stop service: \(error.localizedDescription)")
         }
+        stopMITMProxy()
         platformInterface.reset()
     }
 
@@ -604,6 +627,15 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
     override open func handleAppMessage(_ messageData: Data) async -> Data? {
         if messageData == AdBlockRuntimeStatus.queryMessageData {
+            return try? currentAdBlockStatus().encodeData()
+        }
+        if messageData == AdBlockRuntimeStatus.clearRecordsMessageData {
+            #if !os(tvOS)
+                stateLock.lock()
+                let server = mitmProxyServer
+                stateLock.unlock()
+                server?.clearStatsRecords()
+            #endif
             return try? currentAdBlockStatus().encodeData()
         }
         #if os(iOS) || os(tvOS)

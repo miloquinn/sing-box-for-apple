@@ -235,6 +235,14 @@ public class ExtensionProfile: ObservableObject {
     }
 
     public func fetchAdBlockRuntimeStatus() async -> AdBlockRuntimeStatus? {
+        await sendAdBlockMessage(AdBlockRuntimeStatus.queryMessageData)
+    }
+
+    public func clearAdBlockRecords() async -> AdBlockRuntimeStatus? {
+        await sendAdBlockMessage(AdBlockRuntimeStatus.clearRecordsMessageData)
+    }
+
+    private func sendAdBlockMessage(_ message: Data) async -> AdBlockRuntimeStatus? {
         if isMock || status != .connected {
             return nil
         }
@@ -243,7 +251,7 @@ public class ExtensionProfile: ObservableObject {
         }
         let response: Data? = await withCheckedContinuation { continuation in
             do {
-                try session.sendProviderMessage(AdBlockRuntimeStatus.queryMessageData) { data in
+                try session.sendProviderMessage(message) { data in
                     continuation.resume(returning: data)
                 }
             } catch {

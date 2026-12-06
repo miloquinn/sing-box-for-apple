@@ -52,7 +52,7 @@ sing-box-for-apple/
 │   │   ├── Log/                       # 实时日志视图
 │   │   ├── Profile/                   # 配置文件导入与编辑
 │   │   ├── Module/                    # [新增] 去广告模块与 MITM 证书管理 UI
-│   │   │   ├── ModuleListView.swift   # 模块列表、全局/MITM 开关、批量更新与热重载联动
+│   │   │   ├── ModuleListView.swift   # 模块列表、全局/MITM 开关、按 App 拦截记录与热重载联动
 │   │   │   ├── ImportModuleView.swift # 远端 URL / 本地文件 / 粘贴导入弹窗
 │   │   │   ├── ModuleDetailView.swift # 模块解析统计、MITM 域名/脚本缓存明细与源码预览
 │   │   │   └── MITMCertificateView.swift # Root CA 生成/重置、.mobileconfig/.cer 导出与信任步骤引导

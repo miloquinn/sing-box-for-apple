@@ -46,6 +46,7 @@ public struct ParsedAdBlockModule: Codable, Equatable, Sendable {
     public var scripts: [AdBlockScriptRule]
     public var mitmHostnames: [String]
     public var mitmExcludedHostnames: [String]
+    public var appHostMap: [String: String]
     public var warnings: [String]
 
     public init(
@@ -65,6 +66,7 @@ public struct ParsedAdBlockModule: Codable, Equatable, Sendable {
         scripts: [AdBlockScriptRule] = [],
         mitmHostnames: [String] = [],
         mitmExcludedHostnames: [String] = [],
+        appHostMap: [String: String] = [:],
         warnings: [String] = []
     ) {
         self.name = name
@@ -83,7 +85,36 @@ public struct ParsedAdBlockModule: Codable, Equatable, Sendable {
         self.scripts = scripts
         self.mitmHostnames = mitmHostnames
         self.mitmExcludedHostnames = mitmExcludedHostnames
+        self.appHostMap = appHostMap
         self.warnings = warnings
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, description, author, homepage, category, format, defaultArguments
+        case rules, hosts, urlRewrites, headerRewrites, bodyRewrites, mapLocals, scripts
+        case mitmHostnames, mitmExcludedHostnames, appHostMap, warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        author = try c.decodeIfPresent(String.self, forKey: .author)
+        homepage = try c.decodeIfPresent(String.self, forKey: .homepage)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        format = try c.decodeIfPresent(AdBlockModuleFormat.self, forKey: .format) ?? .surge
+        defaultArguments = try c.decodeIfPresent([String: String].self, forKey: .defaultArguments) ?? [:]
+        rules = try c.decodeIfPresent([AdBlockRuleEntry].self, forKey: .rules) ?? []
+        hosts = try c.decodeIfPresent([AdBlockHostEntry].self, forKey: .hosts) ?? []
+        urlRewrites = try c.decodeIfPresent([AdBlockURLRewriteRule].self, forKey: .urlRewrites) ?? []
+        headerRewrites = try c.decodeIfPresent([AdBlockHeaderRewriteRule].self, forKey: .headerRewrites) ?? []
+        bodyRewrites = try c.decodeIfPresent([AdBlockBodyRewriteRule].self, forKey: .bodyRewrites) ?? []
+        mapLocals = try c.decodeIfPresent([AdBlockMapLocalRule].self, forKey: .mapLocals) ?? []
+        scripts = try c.decodeIfPresent([AdBlockScriptRule].self, forKey: .scripts) ?? []
+        mitmHostnames = try c.decodeIfPresent([String].self, forKey: .mitmHostnames) ?? []
+        mitmExcludedHostnames = try c.decodeIfPresent([String].self, forKey: .mitmExcludedHostnames) ?? []
+        appHostMap = try c.decodeIfPresent([String: String].self, forKey: .appHostMap) ?? [:]
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }
 
     public var requiresMITM: Bool {
@@ -358,6 +389,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public var scriptSources: [String: String]
     public var mitmHostnames: [String]
     public var mitmExcludedHostnames: [String]
+    public var appHostMap: [String: String]
     public var caCredentials: MITMCACredentials?
 
     public init(
@@ -375,6 +407,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         scriptSources: [String: String] = [:],
         mitmHostnames: [String] = [],
         mitmExcludedHostnames: [String] = [],
+        appHostMap: [String: String] = [:],
         caCredentials: MITMCACredentials? = nil
     ) {
         self.adblockEnabled = adblockEnabled
@@ -391,6 +424,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         self.scriptSources = scriptSources
         self.mitmHostnames = mitmHostnames
         self.mitmExcludedHostnames = mitmExcludedHostnames
+        self.appHostMap = appHostMap
         self.caCredentials = caCredentials
     }
 
@@ -409,6 +443,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         case scriptSources
         case mitmHostnames
         case mitmExcludedHostnames
+        case appHostMap
         case caCredentials
     }
 
@@ -428,6 +463,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         scriptSources = try container.decodeIfPresent([String: String].self, forKey: .scriptSources) ?? [:]
         mitmHostnames = try container.decodeIfPresent([String].self, forKey: .mitmHostnames) ?? []
         mitmExcludedHostnames = try container.decodeIfPresent([String].self, forKey: .mitmExcludedHostnames) ?? []
+        appHostMap = try container.decodeIfPresent([String: String].self, forKey: .appHostMap) ?? [:]
         caCredentials = try container.decodeIfPresent(MITMCACredentials.self, forKey: .caCredentials)
     }
 
@@ -468,8 +504,51 @@ public enum AdBlockRuntimeState: String, Codable, Equatable, Sendable {
     case degraded
 }
 
+public struct AdBlockHitEvent: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var timestamp: Date
+    public var host: String
+    public var url: String
+    public var action: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        host: String,
+        url: String,
+        action: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.host = host
+        self.url = url
+        self.action = action
+    }
+}
+
+public struct AdBlockAppRecord: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { appName }
+    public var appName: String
+    public var hitCount: Int
+    public var lastHitAt: Date
+    public var recentEvents: [AdBlockHitEvent]
+
+    public init(
+        appName: String,
+        hitCount: Int,
+        lastHitAt: Date = Date(),
+        recentEvents: [AdBlockHitEvent] = []
+    ) {
+        self.appName = appName
+        self.hitCount = hitCount
+        self.lastHitAt = lastHitAt
+        self.recentEvents = recentEvents
+    }
+}
+
 public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
     public static let queryMessageData = Data("GET_ADBLOCK_STATUS".utf8)
+    public static let clearRecordsMessageData = Data("CLEAR_ADBLOCK_RECORDS".utf8)
 
     public var state: AdBlockRuntimeState
     public var mitmActive: Bool
@@ -479,6 +558,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
     public var rewriteAndScriptCount: Int
     public var interceptedRequestCount: Int
     public var rewrittenOrBlockedCount: Int
+    public var appRecords: [AdBlockAppRecord]
     public var degradedReason: String?
     public var updatedAt: Date
 
@@ -491,6 +571,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         rewriteAndScriptCount: Int = 0,
         interceptedRequestCount: Int = 0,
         rewrittenOrBlockedCount: Int = 0,
+        appRecords: [AdBlockAppRecord] = [],
         degradedReason: String? = nil,
         updatedAt: Date = Date()
     ) {
@@ -502,8 +583,38 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         self.rewriteAndScriptCount = rewriteAndScriptCount
         self.interceptedRequestCount = interceptedRequestCount
         self.rewrittenOrBlockedCount = rewrittenOrBlockedCount
+        self.appRecords = appRecords
         self.degradedReason = degradedReason
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case mitmActive
+        case mitmListenPort
+        case appliedL1Rules
+        case mitmHostnameCount
+        case rewriteAndScriptCount
+        case interceptedRequestCount
+        case rewrittenOrBlockedCount
+        case appRecords
+        case degradedReason
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decodeIfPresent(AdBlockRuntimeState.self, forKey: .state) ?? .inactive
+        mitmActive = try c.decodeIfPresent(Bool.self, forKey: .mitmActive) ?? false
+        mitmListenPort = try c.decodeIfPresent(Int.self, forKey: .mitmListenPort) ?? 0
+        appliedL1Rules = try c.decodeIfPresent(Int.self, forKey: .appliedL1Rules) ?? 0
+        mitmHostnameCount = try c.decodeIfPresent(Int.self, forKey: .mitmHostnameCount) ?? 0
+        rewriteAndScriptCount = try c.decodeIfPresent(Int.self, forKey: .rewriteAndScriptCount) ?? 0
+        interceptedRequestCount = try c.decodeIfPresent(Int.self, forKey: .interceptedRequestCount) ?? 0
+        rewrittenOrBlockedCount = try c.decodeIfPresent(Int.self, forKey: .rewrittenOrBlockedCount) ?? 0
+        appRecords = try c.decodeIfPresent([AdBlockAppRecord].self, forKey: .appRecords) ?? []
+        degradedReason = try c.decodeIfPresent(String.self, forKey: .degradedReason)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public func encodeData() throws -> Data {

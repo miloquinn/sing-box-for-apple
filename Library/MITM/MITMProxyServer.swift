@@ -19,6 +19,7 @@
         private let lock = NSLock()
         private var _interceptedRequests = 0
         private var _rewrittenOrBlocked = 0
+        private var _appRecords: [String: AdBlockAppRecord] = [:]
 
         public init() {}
 
@@ -28,16 +29,59 @@
             lock.unlock()
         }
 
-        public func recordRewrittenOrBlocked() {
+        public func recordRewrittenOrBlocked(
+            appName: String,
+            host: String,
+            url: String,
+            action: String
+        ) {
+            let now = Date()
+            let event = AdBlockHitEvent(
+                timestamp: now,
+                host: host,
+                url: String(url.prefix(240)),
+                action: action
+            )
             lock.lock()
             _rewrittenOrBlocked += 1
+            if var existing = _appRecords[appName] {
+                existing.hitCount += 1
+                existing.lastHitAt = now
+                existing.recentEvents.insert(event, at: 0)
+                if existing.recentEvents.count > 20 {
+                    existing.recentEvents.removeLast(existing.recentEvents.count - 20)
+                }
+                _appRecords[appName] = existing
+            } else {
+                _appRecords[appName] = AdBlockAppRecord(
+                    appName: appName,
+                    hitCount: 1,
+                    lastHitAt: now,
+                    recentEvents: [event]
+                )
+                if _appRecords.count > 100,
+                   let oldestKey = _appRecords.min(by: { $0.value.lastHitAt < $1.value.lastHitAt })?.key
+                {
+                    _appRecords.removeValue(forKey: oldestKey)
+                }
+            }
             lock.unlock()
         }
 
-        public func snapshot() -> (intercepted: Int, rewrittenOrBlocked: Int) {
+        public func clearRecords() {
             lock.lock()
-            defer { lock.unlock() }
-            return (_interceptedRequests, _rewrittenOrBlocked)
+            _rewrittenOrBlocked = 0
+            _appRecords.removeAll()
+            lock.unlock()
+        }
+
+        public func snapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord]) {
+            lock.lock()
+            let records = _appRecords.values.sorted { $0.lastHitAt > $1.lastHitAt }
+            let intercepted = _interceptedRequests
+            let rewritten = _rewrittenOrBlocked
+            lock.unlock()
+            return (intercepted, rewritten, records)
         }
     }
 
@@ -135,8 +179,12 @@
 
         public private(set) var listenPort: Int = 0
 
-        public func statsSnapshot() -> (intercepted: Int, rewrittenOrBlocked: Int) {
+        public func statsSnapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord]) {
             stats.snapshot()
+        }
+
+        public func clearStatsRecords() {
+            stats.clearRecords()
         }
 
         public func setUpstreamSocksPort(_ port: Int) {
@@ -599,16 +647,35 @@
                 guard let self, context.channel.isActive else { return }
                 switch decision {
                 case .closeConnection:
-                    self.stats.recordRewrittenOrBlocked()
+                    let appName = self.rewriteEngine.resolveAppName(forHost: request.host)
+                    self.stats.recordRewrittenOrBlocked(
+                        appName: appName,
+                        host: request.host,
+                        url: request.url,
+                        action: "拦截"
+                    )
                     context.close(promise: nil)
 
                 case let .respond(response):
-                    self.stats.recordRewrittenOrBlocked()
+                    let appName = self.rewriteEngine.resolveAppName(forHost: request.host)
+                    let actionLabel = response.statusCode == 200 ? "本地替换" : "拦截"
+                    self.stats.recordRewrittenOrBlocked(
+                        appName: appName,
+                        host: request.host,
+                        url: request.url,
+                        action: actionLabel
+                    )
                     self.writeResponse(response, to: context, keepAlive: keepAlive)
 
                 case let .forward(forwardedReq, needsResBuffering):
                     if forwardedReq.url != request.url || forwardedReq.headers != request.headers || forwardedReq.body != request.body {
-                        self.stats.recordRewrittenOrBlocked()
+                        let appName = self.rewriteEngine.resolveAppName(forHost: request.host)
+                        self.stats.recordRewrittenOrBlocked(
+                            appName: appName,
+                            host: request.host,
+                            url: request.url,
+                            action: "重写请求"
+                        )
                     }
                     let needsBodyBuffer = needsResBuffering && self.rewriteEngine.needsResponseBodyBuffering(for: forwardedReq.url)
                     self.forwardUpstream(
@@ -880,6 +947,15 @@
                         body: Data()
                     )
                     let updated = rewriteEngine.evaluateResponse(request: request, response: mitmRes, scriptRuntime: scriptRuntime)
+                    if updated.headers != mitmRes.headers || updated.statusCode != mitmRes.statusCode {
+                        let appName = rewriteEngine.resolveAppName(forHost: request.host)
+                        stats.recordRewrittenOrBlocked(
+                            appName: appName,
+                            host: request.host,
+                            url: request.url,
+                            action: "响应净化"
+                        )
+                    }
                     var outHeaders = HTTPHeaders()
                     for h in updated.headers {
                         outHeaders.add(name: h.name, value: h.value)
@@ -981,7 +1057,13 @@
                         scriptDispatchQueue.async {
                             let updated = engine.evaluateResponse(request: req, response: mitmRes, scriptRuntime: runtime)
                             if updated.body != mitmRes.body || updated.headers != mitmRes.headers || updated.statusCode != mitmRes.statusCode {
-                                stats.recordRewrittenOrBlocked()
+                                let appName = engine.resolveAppName(forHost: req.host)
+                                stats.recordRewrittenOrBlocked(
+                                    appName: appName,
+                                    host: req.host,
+                                    url: req.url,
+                                    action: "响应净化"
+                                )
                             }
                             clientChannel.eventLoop.execute {
                                 sendFinalResponse(updated)
@@ -990,7 +1072,13 @@
                     } else {
                         let updated = rewriteEngine.evaluateResponse(request: request, response: mitmRes, scriptRuntime: nil)
                         if updated.body != mitmRes.body || updated.headers != mitmRes.headers || updated.statusCode != mitmRes.statusCode {
-                            stats.recordRewrittenOrBlocked()
+                            let appName = rewriteEngine.resolveAppName(forHost: request.host)
+                            stats.recordRewrittenOrBlocked(
+                                appName: appName,
+                                host: request.host,
+                                url: request.url,
+                                action: "响应净化"
+                            )
                         }
                         sendFinalResponse(updated)
                     }

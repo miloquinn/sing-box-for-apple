@@ -55,10 +55,12 @@ public enum AdBlockModuleManager {
 
     public nonisolated static func delete(_ module: AdBlockModule) async throws {
         let fileURL = module.fileURL()
+        let cacheURL = module.parsedCacheURL()
         _ = try await Database.sharedWriter.write { db in
             try module.delete(db)
         }
         try? FileManager.default.removeItem(at: fileURL)
+        try? FileManager.default.removeItem(at: cacheURL)
     }
 
     private nonisolated static func nextOrder() async throws -> UInt32 {
@@ -316,6 +318,9 @@ public enum AdBlockModuleManager {
                 for excluded in parsed.mitmExcludedHostnames where seenMITMExcluded.insert(excluded).inserted {
                     bundle.mitmExcludedHostnames.append(excluded)
                 }
+                for (host, appLabel) in parsed.appHostMap where bundle.appHostMap[host] == nil {
+                    bundle.appHostMap[host] = appLabel
+                }
             } catch {
                 logger.warning("skip unreadable module \(module.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
@@ -324,14 +329,8 @@ public enum AdBlockModuleManager {
         if mitmEnabled {
             #if !os(tvOS)
                 bundle.caCredentials = CertificateAuthorityStore.loadCredentials()
-                // Ensure any missing cached scripts are read into the self-contained snapshot
-                for script in bundle.scripts {
-                    if bundle.scriptSources[script.scriptURL] == nil,
-                       let source = readCachedScript(for: script.scriptURL)
-                    {
-                        bundle.scriptSources[script.scriptURL] = source
-                    }
-                }
+                // Note: scripts are loaded lazily on demand inside Extension from the shared App Group cache,
+                // keeping startOptions tiny and VPN startup fast even with 200+ remote JS scripts.
             #endif
         }
 

@@ -1,6 +1,34 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%lld MITM hosts · %lld decrypted · %lld blocked": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld میزبان MITM · %2$lld رمزگشایی · %3$lld مسدود/بازنویسی"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld хостов MITM · %2$lld расшифр. · %3$lld заблок."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 个主机 · 已解密 %2$lld 次 · 已拦截/重写 %3$lld 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 個主機 · 已解密 %2$lld 次 · 已攔截/重寫 %3$lld 次"
+          }
+        }
+      }
+    },
     "%lld MITM hosts · %lld rewrites · %lld blocked/rewritten": {
       "localizations": {
         "fa": {
@@ -2022,6 +2050,230 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在讀取執行狀態"
+          }
+        }
+      }
+    },
+    "Blocking Records": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "گزارش مسدودسازی"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Журнал блокировки"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拦截记录"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "攔截記錄"
+          }
+        }
+      }
+    },
+    "Blocked %lld times · %@": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld بار مسدود شد · %2$@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблокировано %1$lld раз · %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拦截 %1$lld 次 · %2$@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已攔截 %1$lld 次 · %2$@"
+          }
+        }
+      }
+    },
+    "Blocked Count": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعداد مسدودسازی"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Количество блокировок"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拦截次数"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "攔截次數"
+          }
+        }
+      }
+    },
+    "Clear": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پاک کردن"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Очистить"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
+    "Connect VPN with MITM active to record blocked ads by app.": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "برای ثبت تبلیغات مسدودشده به تفکیک برنامه، VPN را با MITM فعال متصل کنید."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Подключите VPN с активным MITM для записи блокировок по приложениям."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接 VPN 并开启 MITM 后，将在此按 App 汇总拦截与净化记录。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連線 VPN 並開啟 MITM 後，將在此依 App 彙整攔截與淨化記錄。"
+          }
+        }
+      }
+    },
+    "Last Intercepted": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "آخرین رهگیری"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Последний перехват"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近拦截"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近攔截"
+          }
+        }
+      }
+    },
+    "No ads blocked yet (%lld HTTPS requests inspected). Pull to refresh.": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هنوز تبلیغی مسدود نشده (%lld درخواست HTTPS بررسی شد). برای به‌روزرسانی به پایین بکشید."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Реклама ещё не заблокирована (%lld HTTPS-запросов проверено). Потяните для обновления."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未触发去广告命中（已解密检测 %lld 次 HTTPS 请求），下拉可刷新。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫未觸發去廣告命中（已解密檢測 %lld 次 HTTPS 請求），下拉可重新整理。"
+          }
+        }
+      }
+    },
+    "Recent Intercepted Requests": {
+      "localizations": {
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "درخواست‌های رهگیری‌شده اخیر"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Недавние перехваченные запросы"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近拦截/净化请求明细"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近攔截/淨化請求明細"
           }
         }
       }

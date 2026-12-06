@@ -88,6 +88,13 @@ public extension AdBlockModule {
         FilePath.sharedDirectory.appendingPathComponent(path)
     }
 
+    func parsedCacheURL() -> URL {
+        let base = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        return FilePath.sharedDirectory
+            .appendingPathComponent("adblock/parsed_cache", isDirectory: true)
+            .appendingPathComponent("\(base).json")
+    }
+
     func readContentAsync() async throws -> String {
         let url = fileURL()
         return try await BlockingIO.run {
@@ -97,15 +104,51 @@ public extension AdBlockModule {
 
     func writeContentAsync(_ content: String) async throws {
         let url = fileURL()
+        let cacheURL = parsedCacheURL()
         try await BlockingIO.run {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: url, atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: cacheURL)
         }
     }
 
     func parseContentAsync() async throws -> ParsedAdBlockModule {
-        let content = try await readContentAsync()
+        let url = fileURL()
+        let cacheURL = parsedCacheURL()
+        let moduleFormat = format
         let fileName = remoteURL.flatMap { URL(string: $0)?.lastPathComponent } ?? URL(fileURLWithPath: path).lastPathComponent
-        return AdBlockModuleParser.parse(content: content, format: format, fileName: fileName)
+
+        return try await BlockingIO.run {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let fileSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            let modifiedAt = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+
+            if fileSize > 0,
+               let cacheData = try? Data(contentsOf: cacheURL),
+               let cached = try? JSONDecoder().decode(CachedParsedModuleEnvelope.self, from: cacheData),
+               cached.fileSize == fileSize,
+               abs(cached.modifiedAt - modifiedAt) < 0.001
+            {
+                return cached.parsed
+            }
+
+            let content = try String(contentsOf: url, encoding: .utf8)
+            let parsed = AdBlockModuleParser.parse(content: content, format: moduleFormat, fileName: fileName)
+            if fileSize > 0, let encoded = try? JSONEncoder().encode(CachedParsedModuleEnvelope(
+                fileSize: fileSize,
+                modifiedAt: modifiedAt,
+                parsed: parsed
+            )) {
+                try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? encoded.write(to: cacheURL, options: .atomic)
+            }
+            return parsed
+        }
     }
+}
+
+private struct CachedParsedModuleEnvelope: Codable {
+    let fileSize: UInt64
+    let modifiedAt: TimeInterval
+    let parsed: ParsedAdBlockModule
 }

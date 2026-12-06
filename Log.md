@@ -18,6 +18,10 @@
   - `parseSimpleANDRule` 新增对嵌套 `NOT` / `OR` 及多目标条件组合的拒绝保护，防止将 `AND,((DOMAIN-KEYWORD,...),(DOMAIN-SUFFIX,...))` 误覆盖成整站域名封锁。
 - **精简移除 Quantumult X（圈X）模块支持**：
   - 删除 `Library/AdBlock/QuantumultXParser.swift`，精简 `AdBlockModuleFormat` / `AdBlockModuleParser` / `AdBlockScriptRule` / `ScriptRuntime.swift` / `ImportModuleView.swift` / `ModuleListView.swift` / `Localizable.xcstrings` 及 `Project.md`，统一仅支持 Surge（`.sgmodule` / `.module`）模块格式（对历史已存格式值保持兼容解码）。
+- **启动提速、`cache-file: timeout` 自愈与按 App 拦截记录（`AdBlockModuleManager.swift`、`AdBlockModule.swift`、`RewriteEngine.swift`、`MITMProxyServer.swift`、`ExtensionProvider.swift`、`ModuleListView.swift`）**：
+  - 模块解析结果按文件大小与修改时间缓存在共享目录 `adblock/parsed_cache/`，且移除启动时全量塞入 `bundle.scriptSources` 的 XPC 传输（改为 `RewriteEngine` 命中时懒加载共享目录缓存的 JS），`RewriteEngine` 改为 `LazyRegex` + `hostHint` 按域名快速跳过，显著缩短点击“开始”耗时并降低 50MB 扩展内存占用。
+  - `ExtensionProvider.stopService` 调整为先关闭 `commandServer` 再停止 `mitmProxyServer`，`startService` 针对 `initialize cache-file: timeout` 增加最多 4 次退避重试。
+  - `SurgeModuleParser` 与 `RewriteEngine` 建立 `# > AppName` 主机映射及主流 App/广告 SDK 归类，`ModuleListView` 新增仿 Swipt 风格“拦截记录”列表（按 App 汇总拦截次数、时间与最近请求明细，支持清空），并在状态卡常驻展示已解密与已拦截计数。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 

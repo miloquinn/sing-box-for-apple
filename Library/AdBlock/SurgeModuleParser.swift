@@ -59,10 +59,11 @@ public enum SurgeModuleParser {
         }
 
         var section: Section = .none
+        var currentAppLabel: String?
 
         for rawLine in lines {
             var line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") || line.hasPrefix(";") {
+            if line.isEmpty {
                 continue
             }
 
@@ -70,29 +71,37 @@ public enum SurgeModuleParser {
                 line = substituteArguments(line, arguments: mergedArguments)
             }
 
+            if line.hasPrefix("#") || line.hasPrefix("//") || line.hasPrefix(";") {
+                if line.hasPrefix("#") {
+                    parseAppAttributionComment(line, currentAppLabel: &currentAppLabel, into: &result)
+                }
+                continue
+            }
+
             if line.hasPrefix("["), let endIdx = line.firstIndex(of: "]") {
                 let secName = String(line[line.index(after: line.startIndex) ..< endIdx])
                     .trimmingCharacters(in: .whitespaces)
                     .lowercased()
                 section = Section(rawValue: secName) ?? .unknown
+                currentAppLabel = nil
                 continue
             }
 
             switch section {
             case .rule:
-                parseRuleLine(line, into: &result)
+                parseRuleLine(line, appLabel: currentAppLabel, into: &result)
             case .host:
                 parseHostLine(line, into: &result)
             case .urlRewrite:
-                parseURLRewriteLine(line, into: &result)
+                parseURLRewriteLine(line, appLabel: currentAppLabel, into: &result)
             case .headerRewrite:
-                parseHeaderRewriteLine(line, into: &result)
+                parseHeaderRewriteLine(line, appLabel: currentAppLabel, into: &result)
             case .bodyRewrite:
-                parseBodyRewriteLine(line, into: &result)
+                parseBodyRewriteLine(line, appLabel: currentAppLabel, into: &result)
             case .mapLocal:
-                parseMapLocalLine(line, into: &result)
+                parseMapLocalLine(line, appLabel: currentAppLabel, into: &result)
             case .script:
-                parseScriptLine(line, into: &result)
+                parseScriptLine(line, appLabel: currentAppLabel, into: &result)
             case .mitm:
                 parseMITMLine(line, into: &result)
             case .none, .general, .unknown:
@@ -101,6 +110,113 @@ public enum SurgeModuleParser {
         }
 
         return result
+    }
+
+    private static func parseAppAttributionComment(
+        _ commentLine: String,
+        currentAppLabel: inout String?,
+        into result: inout ParsedAdBlockModule
+    ) {
+        let body = commentLine.dropFirst().trimmingCharacters(in: .whitespaces)
+        if body.hasPrefix(">") {
+            let candidate = body.dropFirst().trimmingCharacters(in: .whitespaces)
+            let lower = candidate.lowercased()
+            if !candidate.isEmpty,
+               candidate.count <= 48,
+               !candidate.contains(">>>"),
+               !candidate.contains("<<<"),
+               !candidate.contains("✅"),
+               !candidate.contains("🟣"),
+               !lower.hasPrefix("hostname"),
+               !lower.hasPrefix("http://"),
+               !lower.hasPrefix("https://")
+            {
+                currentAppLabel = candidate
+            }
+            return
+        }
+
+        if let label = currentAppLabel {
+            let lower = body.lowercased()
+            if lower.hasPrefix("hostname") || lower.hasPrefix("host ") || lower.hasPrefix("host=") {
+                if let eqIdx = body.firstIndex(of: "=") {
+                    let hostList = String(body[body.index(after: eqIdx)...])
+                    for rawToken in hostList.split(separator: ",") {
+                        recordAppHost(String(rawToken), label: label, into: &result)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func recordAppHost(_ rawHost: String, label: String?, into result: inout ParsedAdBlockModule) {
+        guard let label, !label.isEmpty else { return }
+        var h = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h.hasPrefix("%append%") {
+            h = String(h.dropFirst("%append%".count)).trimmingCharacters(in: .whitespaces)
+        } else if h.hasPrefix("%insert%") {
+            h = String(h.dropFirst("%insert%".count)).trimmingCharacters(in: .whitespaces)
+        }
+        if h.hasPrefix("-") { return }
+        while h.hasPrefix("*.") {
+            h = String(h.dropFirst(2))
+        }
+        if h.hasPrefix(".") {
+            h = String(h.dropFirst())
+        }
+        if let colon = h.firstIndex(of: ":") {
+            h = String(h[..<colon])
+        }
+        guard !h.isEmpty, h.count <= 128, h.contains("."), !h.contains("*"), !h.contains("?") else { return }
+        if result.appHostMap[h] == nil {
+            result.appHostMap[h] = label
+        }
+    }
+
+    private static func extractLiteralHost(fromPattern pattern: String) -> String? {
+        var s = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("^") { s.removeFirst() }
+        for prefix in ["https?:\\/\\/", "https?://", "https:\\/\\/", "https://", "http:\\/\\/", "http://"] {
+            if s.lowercased().hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        let terminators: Set<Character> = ["/", "\\", ":", "?", "$", "(", "["]
+        var raw = ""
+        var escaped = false
+        for ch in s {
+            if escaped {
+                if ch == "." {
+                    raw.append(".")
+                } else if ch == "/" {
+                    break
+                } else {
+                    return nil
+                }
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                continue
+            }
+            if terminators.contains(ch) {
+                break
+            }
+            raw.append(ch)
+        }
+        let cleaned = raw.lowercased()
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-")
+        guard !cleaned.isEmpty,
+              cleaned.contains("."),
+              !cleaned.hasPrefix("."),
+              !cleaned.hasSuffix("."),
+              cleaned.unicodeScalars.allSatisfy({ allowed.contains($0) })
+        else {
+            return nil
+        }
+        return cleaned
     }
 
     // MARK: - Header Arguments
@@ -131,7 +247,7 @@ public enum SurgeModuleParser {
 
     // MARK: - [Rule]
 
-    private static func parseRuleLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseRuleLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         let cleaned = stripInlineComment(line)
         guard !cleaned.isEmpty else { return }
 
@@ -155,6 +271,9 @@ public enum SurgeModuleParser {
         // URL-REGEX in [Rule] translates to a L2 URL Rewrite rule.
         if ruleType == "URL-REGEX" {
             if let rewriteAction = mapRejectPolicyToURLRewriteAction(policy) {
+                if let host = extractLiteralHost(fromPattern: value) {
+                    recordAppHost(host, label: appLabel, into: &result)
+                }
                 result.urlRewrites.append(AdBlockURLRewriteRule(pattern: value, replacement: nil, action: rewriteAction))
             }
             return
@@ -165,11 +284,15 @@ public enum SurgeModuleParser {
         switch ruleType {
         case "DOMAIN", "HOST":
             if !value.isEmpty {
-                result.rules.append(AdBlockRuleEntry(kind: .domain, value: value.lowercased(), action: action))
+                let host = value.lowercased()
+                recordAppHost(host, label: appLabel, into: &result)
+                result.rules.append(AdBlockRuleEntry(kind: .domain, value: host, action: action))
             }
         case "DOMAIN-SUFFIX", "HOST-SUFFIX":
             if !value.isEmpty {
-                result.rules.append(AdBlockRuleEntry(kind: .domainSuffix, value: value.lowercased(), action: action))
+                let host = value.lowercased()
+                recordAppHost(host, label: appLabel, into: &result)
+                result.rules.append(AdBlockRuleEntry(kind: .domainSuffix, value: host, action: action))
             }
         case "DOMAIN-KEYWORD", "HOST-KEYWORD":
             if !value.isEmpty {
@@ -344,7 +467,7 @@ public enum SurgeModuleParser {
 
     // MARK: - [URL Rewrite]
 
-    private static func parseURLRewriteLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseURLRewriteLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         let tokens = tokenizeWhitespacePreservingQuotes(line)
         guard tokens.count >= 2 else { return }
 
@@ -354,6 +477,9 @@ public enum SurgeModuleParser {
         // 2-token shorthand: `<regex> reject-200`
         if tokens.count == 2 {
             if let action = parseURLRewriteAction(lastLower) {
+                if let host = extractLiteralHost(fromPattern: pattern) {
+                    recordAppHost(host, label: appLabel, into: &result)
+                }
                 result.urlRewrites.append(AdBlockURLRewriteRule(pattern: pattern, replacement: nil, action: action))
             }
             return
@@ -362,6 +488,9 @@ public enum SurgeModuleParser {
         // Standard 3-token Surge form: `<regex> <replacement-or-dash> <type>`
         let replacementToken = tokens[1]
         if let action = parseURLRewriteAction(lastLower) {
+            if let host = extractLiteralHost(fromPattern: pattern) {
+                recordAppHost(host, label: appLabel, into: &result)
+            }
             let replacement: String? = (replacementToken == "-" || replacementToken == "_") ? nil : replacementToken
             result.urlRewrites.append(AdBlockURLRewriteRule(pattern: pattern, replacement: replacement, action: action))
         }
@@ -392,7 +521,7 @@ public enum SurgeModuleParser {
 
     // MARK: - [Header Rewrite]
 
-    private static func parseHeaderRewriteLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseHeaderRewriteLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         let tokens = tokenizeWhitespacePreservingQuotes(line)
         guard tokens.count >= 4 else { return }
 
@@ -409,6 +538,9 @@ public enum SurgeModuleParser {
 
         guard tokens.count >= idx + 3 else { return }
         let urlPattern = tokens[idx]
+        if let host = extractLiteralHost(fromPattern: urlPattern) {
+            recordAppHost(host, label: appLabel, into: &result)
+        }
         let opToken = tokens[idx + 1].lowercased()
         let headerName = tokens[idx + 2]
 
@@ -457,9 +589,12 @@ public enum SurgeModuleParser {
 
     // MARK: - [Body Rewrite]
 
-    private static func parseBodyRewriteLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseBodyRewriteLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         let tokens = tokenizeWhitespacePreservingQuotes(line)
         guard tokens.count >= 3 else { return }
+        if let host = extractLiteralHost(fromPattern: tokens[1]) {
+            recordAppHost(host, label: appLabel, into: &result)
+        }
 
         let kind = tokens[0].lowercased()
         switch kind {
@@ -497,11 +632,14 @@ public enum SurgeModuleParser {
 
     // MARK: - [Map Local]
 
-    private static func parseMapLocalLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseMapLocalLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         let tokens = tokenizeWhitespacePreservingQuotes(line)
         guard tokens.count >= 2 else { return }
 
         let urlPattern = tokens[0]
+        if let host = extractLiteralHost(fromPattern: urlPattern) {
+            recordAppHost(host, label: appLabel, into: &result)
+        }
         var dataType: AdBlockMapLocalDataType = .text
         var dataValue = ""
         var statusCode = 200
@@ -556,7 +694,7 @@ public enum SurgeModuleParser {
 
     // MARK: - [Script]
 
-    private static func parseScriptLine(_ line: String, into result: inout ParsedAdBlockModule) {
+    private static func parseScriptLine(_ line: String, appLabel: String? = nil, into result: inout ParsedAdBlockModule) {
         guard let eqIdx = line.firstIndex(of: "=") else { return }
         let name = line[..<eqIdx].trimmingCharacters(in: .whitespaces)
         let body = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
@@ -578,6 +716,9 @@ public enum SurgeModuleParser {
               let scriptPath = params["script-path"], !scriptPath.isEmpty
         else {
             return
+        }
+        if let host = extractLiteralHost(fromPattern: pattern) {
+            recordAppHost(host, label: appLabel, into: &result)
         }
 
         let requiresBody = parseBool(params["requires-body"])

@@ -161,36 +161,66 @@
             0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
         ])
 
+        private final class LazyRegex: @unchecked Sendable {
+            let pattern: String
+            private let lock = NSLock()
+            private var resolved = false
+            private var compiled: NSRegularExpression?
+
+            init(pattern: String) {
+                self.pattern = pattern
+            }
+
+            func expression() -> NSRegularExpression? {
+                lock.lock()
+                defer { lock.unlock() }
+                if !resolved {
+                    compiled = try? NSRegularExpression(pattern: pattern)
+                    resolved = true
+                }
+                return compiled
+            }
+        }
+
         private struct CompiledURLRewrite {
-            let regex: NSRegularExpression
+            let hostHint: String?
+            let regex: LazyRegex
             let rule: AdBlockURLRewriteRule
         }
 
         private struct CompiledHeaderRewrite {
-            let urlRegex: NSRegularExpression
-            let valueRegex: NSRegularExpression?
+            let hostHint: String?
+            let urlRegex: LazyRegex
+            let valueRegex: LazyRegex?
             let rule: AdBlockHeaderRewriteRule
         }
 
         private struct CompiledBodyRewrite {
-            let urlRegex: NSRegularExpression
-            let bodyRegex: NSRegularExpression?
+            let hostHint: String?
+            let urlRegex: LazyRegex
+            let bodyRegex: LazyRegex?
             let rule: AdBlockBodyRewriteRule
         }
 
         private struct CompiledMapLocal {
-            let regex: NSRegularExpression
+            let hostHint: String?
+            let regex: LazyRegex
             let rule: AdBlockMapLocalRule
         }
 
         private struct CompiledScript {
-            let regex: NSRegularExpression
+            let hostHint: String?
+            let regex: LazyRegex
             let rule: AdBlockScriptRule
-            let source: String
         }
 
         private let mitmHostnames: [String]
         private let mitmExcludedHostnames: [String]
+        private let appHostMap: [String: String]
+        private let bundledScriptSources: [String: String]
+        private let scriptSourceLock = NSLock()
+        private var lazyScriptCache: [String: String] = [:]
+        private var missingScriptURLs: Set<String> = []
         private let urlRewrites: [CompiledURLRewrite]
         private let requestHeaderRewrites: [CompiledHeaderRewrite]
         private let responseHeaderRewrites: [CompiledHeaderRewrite]
@@ -209,18 +239,28 @@
             #endif
             mitmHostnames = bundle.mitmHostnames
             mitmExcludedHostnames = bundle.mitmExcludedHostnames
+            appHostMap = bundle.appHostMap
+            bundledScriptSources = bundle.scriptSources
 
             urlRewrites = bundle.urlRewrites.compactMap { rule in
-                guard let regex = try? NSRegularExpression(pattern: rule.pattern) else { return nil }
-                return CompiledURLRewrite(regex: regex, rule: rule)
+                guard !rule.pattern.isEmpty else { return nil }
+                return CompiledURLRewrite(
+                    hostHint: Self.extractHostHint(fromPattern: rule.pattern),
+                    regex: LazyRegex(pattern: rule.pattern),
+                    rule: rule
+                )
             }
 
             var reqHeaders: [CompiledHeaderRewrite] = []
             var resHeaders: [CompiledHeaderRewrite] = []
-            for rule in bundle.headerRewrites {
-                guard let urlRegex = try? NSRegularExpression(pattern: rule.urlPattern) else { continue }
-                let valRegex = rule.matchPattern.flatMap { try? NSRegularExpression(pattern: $0) }
-                let compiled = CompiledHeaderRewrite(urlRegex: urlRegex, valueRegex: valRegex, rule: rule)
+            for rule in bundle.headerRewrites where !rule.urlPattern.isEmpty {
+                let valRegex = rule.matchPattern.flatMap { $0.isEmpty ? nil : LazyRegex(pattern: $0) }
+                let compiled = CompiledHeaderRewrite(
+                    hostHint: Self.extractHostHint(fromPattern: rule.urlPattern),
+                    urlRegex: LazyRegex(pattern: rule.urlPattern),
+                    valueRegex: valRegex,
+                    rule: rule
+                )
                 if rule.direction == .request {
                     reqHeaders.append(compiled)
                 } else {
@@ -232,10 +272,14 @@
 
             var reqBodies: [CompiledBodyRewrite] = []
             var resBodies: [CompiledBodyRewrite] = []
-            for rule in bundle.bodyRewrites {
-                guard let urlRegex = try? NSRegularExpression(pattern: rule.urlPattern) else { continue }
-                let bodyRegex = rule.isJQ ? nil : (try? NSRegularExpression(pattern: rule.matchPattern))
-                let compiled = CompiledBodyRewrite(urlRegex: urlRegex, bodyRegex: bodyRegex, rule: rule)
+            for rule in bundle.bodyRewrites where !rule.urlPattern.isEmpty {
+                let bodyRegex = (rule.isJQ || rule.matchPattern.isEmpty) ? nil : LazyRegex(pattern: rule.matchPattern)
+                let compiled = CompiledBodyRewrite(
+                    hostHint: Self.extractHostHint(fromPattern: rule.urlPattern),
+                    urlRegex: LazyRegex(pattern: rule.urlPattern),
+                    bodyRegex: bodyRegex,
+                    rule: rule
+                )
                 if rule.direction == .request {
                     reqBodies.append(compiled)
                 } else {
@@ -246,20 +290,22 @@
             responseBodyRewrites = resBodies
 
             mapLocals = bundle.mapLocals.compactMap { rule in
-                guard let regex = try? NSRegularExpression(pattern: rule.urlPattern) else { return nil }
-                return CompiledMapLocal(regex: regex, rule: rule)
+                guard !rule.urlPattern.isEmpty else { return nil }
+                return CompiledMapLocal(
+                    hostHint: Self.extractHostHint(fromPattern: rule.urlPattern),
+                    regex: LazyRegex(pattern: rule.urlPattern),
+                    rule: rule
+                )
             }
 
             var reqScripts: [CompiledScript] = []
             var resScripts: [CompiledScript] = []
-            for rule in bundle.scripts {
-                guard let regex = try? NSRegularExpression(pattern: rule.urlPattern),
-                      let source = bundle.scriptSources[rule.scriptURL],
-                      !source.isEmpty
-                else {
-                    continue
-                }
-                let compiled = CompiledScript(regex: regex, rule: rule, source: source)
+            for rule in bundle.scripts where !rule.urlPattern.isEmpty && !rule.scriptURL.isEmpty {
+                let compiled = CompiledScript(
+                    hostHint: Self.extractHostHint(fromPattern: rule.urlPattern),
+                    regex: LazyRegex(pattern: rule.urlPattern),
+                    rule: rule
+                )
                 if rule.type == .httpRequest {
                     reqScripts.append(compiled)
                 } else {
@@ -289,45 +335,92 @@
             return false
         }
 
+        public func resolveAppName(forHost rawHost: String) -> String {
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !host.isEmpty else { return "Unknown" }
+
+            if let exact = appHostMap[host] {
+                return exact
+            }
+            var candidate = host
+            while let dot = candidate.firstIndex(of: ".") {
+                candidate = String(candidate[candidate.index(after: dot)...])
+                if !candidate.contains(".") { break }
+                if let mapped = appHostMap[candidate] {
+                    return mapped
+                }
+            }
+
+            let fallbacks: [(String, String)] = [
+                ("bilibili", "哔哩哔哩"), ("biliapi", "哔哩哔哩"), ("hdslb.com", "哔哩哔哩"),
+                ("tieba", "百度贴吧"),
+                ("cainiao", "菜鸟"),
+                ("taobao", "淘宝 / 阿里"), ("alicdn", "淘宝 / 阿里"), ("mmstat", "淘宝 / 阿里"), ("tanx.com", "淘宝 / 阿里"),
+                ("jd.com", "京东"), ("360buy", "京东"),
+                ("xiaohongshu", "小红书"), ("xhscdn", "小红书"),
+                ("weibo", "微博"),
+                ("zhihu", "知乎"),
+                ("pangolin", "抖音 / 穿山甲"), ("pangle", "抖音 / 穿山甲"), ("snssdk", "抖音 / 穿山甲"), ("douyin", "抖音 / 穿山甲"), ("zijieapi", "字节跳动"),
+                ("gdt.qq.com", "腾讯广告"), ("e.qq.com", "腾讯广告"),
+                ("qq.com", "腾讯 / QQ"), ("weixin", "微信"), ("wechat", "微信"),
+                ("baidu.com", "百度"), ("pos.baidu.com", "百度广告"),
+                ("meituan", "美团"), ("dianping", "大众点评"),
+                ("amap.com", "高德地图"),
+                ("pocketuni.net", "PU口袋校园"),
+                ("12306.cn", "铁路 12306"),
+                ("youtube", "YouTube"), ("googlevideo", "YouTube"),
+                ("doubleclick", "Google Ads"), ("googlesyndication", "Google Ads"),
+            ]
+            for (keyword, name) in fallbacks where host.contains(keyword) {
+                return name
+            }
+            return host
+        }
+
         public func needsRequestBuffering(for url: String) -> Bool {
-            if requestBodyRewrites.contains(where: { matches($0.urlRegex, url) }) {
+            let host = Self.hostFromURLString(url)
+            if requestBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if requestScripts.contains(where: { $0.rule.requiresBody && matches($0.regex, url) }) {
+            if requestScripts.contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
         }
 
         public func needsResponseBuffering(for url: String) -> Bool {
-            if responseHeaderRewrites.contains(where: { matches($0.urlRegex, url) }) {
+            let host = Self.hostFromURLString(url)
+            if responseHeaderRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseBodyRewrites.contains(where: { matches($0.urlRegex, url) }) {
+            if responseBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseScripts.contains(where: { matches($0.regex, url) }) {
+            if responseScripts.contains(where: { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
         }
 
         public func needsResponseBodyBuffering(for url: String) -> Bool {
-            if responseBodyRewrites.contains(where: { matches($0.urlRegex, url) }) {
+            let host = Self.hostFromURLString(url)
+            if responseBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseScripts.contains(where: { $0.rule.requiresBody && matches($0.regex, url) }) {
+            if responseScripts.contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
         }
 
         public func hasMatchingRequestScript(for url: String) -> Bool {
-            requestScripts.contains { matches($0.regex, url) }
+            let host = Self.hostFromURLString(url)
+            return requestScripts.contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
         }
 
         public func hasMatchingResponseScript(for url: String) -> Bool {
-            responseScripts.contains { matches($0.regex, url) }
+            let host = Self.hostFromURLString(url)
+            return responseScripts.contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
         }
 
         // MARK: - Request Phase
@@ -337,14 +430,15 @@
             scriptRuntime: ScriptRuntime?
         ) -> MITMRequestDecision {
             var request = originalRequest
+            var reqHost = request.host.lowercased()
 
             // 1. Map Local
-            for entry in mapLocals where matches(entry.regex, request.url) {
+            for entry in mapLocals where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 return .respond(buildMapLocalResponse(entry.rule))
             }
 
             // 2. URL Rewrite
-            for entry in urlRewrites where matches(entry.regex, request.url) {
+            for entry in urlRewrites where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 switch entry.rule.action {
                 case .reject:
                     return .closeConnection
@@ -403,18 +497,21 @@
                     if let replacement = entry.rule.replacement {
                         let newURL = replaceMatches(entry.regex, in: request.url, template: replacement)
                         applyRewrittenURL(newURL, to: &request)
+                        reqHost = request.host.lowercased()
                     }
                 }
             }
 
             // 3. Request Header Rewrites
-            for entry in requestHeaderRewrites where matches(entry.urlRegex, request.url) {
+            for entry in requestHeaderRewrites where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 applyHeaderRewrite(entry, to: &request.headers)
             }
 
             // 4. Request Body Rewrites
             if !request.body.isEmpty {
-                let matchingBodyRules = requestBodyRewrites.filter { matches($0.urlRegex, request.url) }
+                let matchingBodyRules = requestBodyRewrites.filter {
+                    matchesURL($0.urlRegex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
+                }
                 if !matchingBodyRules.isEmpty, var text = String(data: request.body, encoding: .utf8) {
                     var changed = false
                     for entry in matchingBodyRules {
@@ -436,10 +533,11 @@
 
             // 5. Request Scripts
             if let scriptRuntime {
-                for entry in requestScripts where matches(entry.regex, request.url) {
+                for entry in requestScripts where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+                    guard let source = resolveScriptSource(for: entry.rule.scriptURL) else { continue }
                     let outcome = scriptRuntime.executeRequestScript(
                         rule: entry.rule,
-                        source: entry.source,
+                        source: source,
                         request: request
                     )
                     switch outcome {
@@ -449,6 +547,7 @@
                         return .respond(response)
                     case let .modifiedRequest(updated):
                         request = updated
+                        reqHost = request.host.lowercased()
                     }
                 }
             }
@@ -465,14 +564,19 @@
             scriptRuntime: ScriptRuntime?
         ) -> MITMHTTPResponse {
             var response = originalResponse
+            let reqHost = request.host.lowercased()
 
             // 1. Response Header Rewrites
-            for entry in responseHeaderRewrites where matches(entry.urlRegex, request.url) {
+            for entry in responseHeaderRewrites where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 applyHeaderRewrite(entry, to: &response.headers)
             }
 
-            let matchingBodyRules = responseBodyRewrites.filter { matches($0.urlRegex, request.url) }
-            let matchingScripts = responseScripts.filter { matches($0.regex, request.url) }
+            let matchingBodyRules = responseBodyRewrites.filter {
+                matchesURL($0.urlRegex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
+            }
+            let matchingScripts = responseScripts.filter {
+                matchesURL($0.regex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
+            }
             guard !matchingBodyRules.isEmpty || !matchingScripts.isEmpty else {
                 return response
             }
@@ -516,9 +620,10 @@
             // 3. Response Scripts
             if let scriptRuntime {
                 for entry in matchingScripts {
+                    guard let source = resolveScriptSource(for: entry.rule.scriptURL) else { continue }
                     if let updated = scriptRuntime.executeResponseScript(
                         rule: entry.rule,
-                        source: entry.source,
+                        source: source,
                         request: request,
                         response: response
                     ) {
@@ -541,12 +646,107 @@
 
         // MARK: - Helpers
 
-        private func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
-            let range = NSRange(text.startIndex ..< text.endIndex, in: text)
-            return regex.firstMatch(in: text, options: [], range: range) != nil
+        private func resolveScriptSource(for scriptURL: String) -> String? {
+            if let bundled = bundledScriptSources[scriptURL], !bundled.isEmpty {
+                return bundled
+            }
+            scriptSourceLock.lock()
+            if let cached = lazyScriptCache[scriptURL] {
+                scriptSourceLock.unlock()
+                return cached
+            }
+            if missingScriptURLs.contains(scriptURL) {
+                scriptSourceLock.unlock()
+                return nil
+            }
+            scriptSourceLock.unlock()
+
+            let loaded = AdBlockModuleManager.readCachedScript(for: scriptURL)
+            scriptSourceLock.lock()
+            if let loaded, !loaded.isEmpty {
+                lazyScriptCache[scriptURL] = loaded
+                scriptSourceLock.unlock()
+                return loaded
+            }
+            missingScriptURLs.insert(scriptURL)
+            scriptSourceLock.unlock()
+            return nil
         }
 
-        private func replaceMatches(_ regex: NSRegularExpression, in text: String, template: String) -> String {
+        private static func hostFromURLString(_ urlString: String) -> String? {
+            URL(string: urlString)?.host?.lowercased()
+        }
+
+        private static func extractHostHint(fromPattern pattern: String) -> String? {
+            var s = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard s.hasPrefix("^") else { return nil }
+            s.removeFirst()
+
+            var matchedPrefix = false
+            for prefix in ["https?:\\/\\/", "https?://", "https:\\/\\/", "https://", "http:\\/\\/", "http://"] {
+                if s.lowercased().hasPrefix(prefix) {
+                    s = String(s.dropFirst(prefix.count))
+                    matchedPrefix = true
+                    break
+                }
+            }
+            guard matchedPrefix else { return nil }
+
+            var host = ""
+            var escaped = false
+            var endedAtSlash = false
+            for ch in s {
+                if escaped {
+                    if ch == "." {
+                        host.append(".")
+                    } else if ch == "/" {
+                        endedAtSlash = true
+                        break
+                    } else {
+                        return nil
+                    }
+                    escaped = false
+                    continue
+                }
+                if ch == "\\" {
+                    escaped = true
+                    continue
+                }
+                if ch == "/" || ch == ":" {
+                    endedAtSlash = true
+                    break
+                }
+                // Any regex metacharacter inside host part disables host hint so regex runs normally.
+                if "*+?()[]{}|^$.".contains(ch) {
+                    return nil
+                }
+                host.append(ch)
+            }
+            guard endedAtSlash else { return nil }
+            let lower = host.lowercased()
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-")
+            guard !lower.isEmpty,
+                  lower.contains("."),
+                  !lower.hasPrefix("."),
+                  !lower.hasSuffix("."),
+                  lower.unicodeScalars.allSatisfy({ allowed.contains($0) })
+            else {
+                return nil
+            }
+            return lower
+        }
+
+        private func matchesURL(_ lazyRegex: LazyRegex, hostHint: String?, url: String, reqHost: String?) -> Bool {
+            if let hostHint, let reqHost, hostHint != reqHost {
+                return false
+            }
+            guard let regex = lazyRegex.expression() else { return false }
+            let range = NSRange(url.startIndex ..< url.endIndex, in: url)
+            return regex.firstMatch(in: url, options: [], range: range) != nil
+        }
+
+        private func replaceMatches(_ lazyRegex: LazyRegex, in text: String, template: String) -> String {
+            guard let regex = lazyRegex.expression() else { return text }
             let range = NSRange(text.startIndex ..< text.endIndex, in: text)
             return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
         }

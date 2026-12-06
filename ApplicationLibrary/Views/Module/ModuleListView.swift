@@ -32,6 +32,9 @@ public struct ModuleListView: View {
                 FormView {
                     statusSection
                     controlsSection
+                    #if !os(tvOS)
+                        recordsSection
+                    #endif
                     modulesSection
                 }
                 #if !os(tvOS)
@@ -225,6 +228,71 @@ public struct ModuleListView: View {
         }
     #endif
 
+    #if !os(tvOS)
+        // MARK: - Section 2.5: Swipt-style Per-App Blocking Records
+
+        private var recordsSection: some View {
+            let records = runtimeStatus?.appRecords ?? []
+            return Section {
+                if records.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "tray")
+                            .foregroundStyle(.secondary)
+                        if isTunnelConnected && runtimeStatus?.state == .active {
+                            Text("No ads blocked yet (\(runtimeStatus?.interceptedRequestCount ?? 0) HTTPS requests inspected). Pull to refresh.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Connect VPN with MITM active to record blocked ads by app.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                } else {
+                    ForEach(records) { record in
+                        FormNavigationLink {
+                            AdBlockAppRecordDetailView(record: record)
+                        } label: {
+                            HStack(spacing: 12) {
+                                AppRecordMonogramIcon(name: record.appName)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.appName)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(1)
+                                    Text("Blocked \(record.hitCount) times · \(record.lastHitAt.formatted(date: .omitted, time: .shortened))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Blocking Records")
+                    Spacer()
+                    if !records.isEmpty {
+                        let totalHits = records.reduce(0) { $0 + $1.hitCount }
+                        Text("\(records.count) · \(totalHits)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Clear") {
+                            Task {
+                                if let profile = environments.extensionProfile, profile.status == .connected {
+                                    runtimeStatus = await profile.clearAdBlockRecords()
+                                }
+                            }
+                        }
+                        .font(.caption)
+                        .textCase(.none)
+                    }
+                }
+            }
+        }
+    #endif
+
     // MARK: - Section 3: Installed Modules
 
     private var modulesSection: some View {
@@ -332,12 +400,9 @@ public struct ModuleListView: View {
                         )
                     }
                 #endif
-                let subtitle: String
-                if runtime.rewrittenOrBlockedCount > 0 {
-                    subtitle = String(localized: "\(runtime.mitmHostnameCount) MITM hosts · \(runtime.rewriteAndScriptCount) rewrites · \(runtime.rewrittenOrBlockedCount) blocked/rewritten")
-                } else {
-                    subtitle = String(localized: "\(runtime.appliedL1Rules) rules · \(runtime.mitmHostnameCount) MITM hosts · \(runtime.rewriteAndScriptCount) rewrites")
-                }
+                let subtitle = String(
+                    localized: "\(runtime.mitmHostnameCount) MITM hosts · \(runtime.interceptedRequestCount) decrypted · \(runtime.rewrittenOrBlockedCount) blocked"
+                )
                 return StatusPresentation(
                     icon: "checkmark.shield.fill",
                     tint: .green,
@@ -490,6 +555,85 @@ public struct ModuleListView: View {
         } catch {
             alert = AlertState(action: "reload service", error: error)
         }
+    }
+}
+
+private struct AppRecordMonogramIcon: View {
+    let name: String
+
+    private static let palette: [Color] = [
+        .blue, .pink, .orange, .purple, .teal, .indigo, .green, .red,
+    ]
+
+    private var tint: Color {
+        var hash = 0
+        for scalar in name.unicodeScalars {
+            hash = (hash &* 31 &+ Int(scalar.value)) & 0x7FFF_FFFF
+        }
+        return Self.palette[hash % Self.palette.count]
+    }
+
+    private var glyph: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "?" }
+        return String(first).uppercased()
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(tint)
+                .frame(width: 34, height: 34)
+            Text(glyph)
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+private struct AdBlockAppRecordDetailView: View {
+    let record: AdBlockAppRecord
+
+    var body: some View {
+        FormView {
+            Section("Summary") {
+                FormTextItem("App", record.appName)
+                FormTextItem("Blocked Count", "\(record.hitCount)")
+                FormTextItem("Last Intercepted", record.lastHitAt.formatted(date: .abbreviated, time: .standard))
+            }
+
+            Section("Recent Intercepted Requests") {
+                ForEach(record.recentEvents) { event in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(event.action)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundStyle(Color.accentColor)
+                                .clipShape(Capsule())
+                            Text(event.host)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(event.timestamp.formatted(date: .omitted, time: .standard))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(event.url)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .navigationTitle(record.appName)
+        #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 
