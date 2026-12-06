@@ -28,7 +28,6 @@ public struct ImportModuleView: View {
     private let onImported: () -> Void
 
     @State private var source: ImportSource = .remoteURL
-    @State private var format: AdBlockModuleFormat = .auto
     @State private var name = ""
     @State private var urlString = ""
     @State private var contentText = ""
@@ -84,7 +83,7 @@ public struct ImportModuleView: View {
                 } header: {
                     Text("Module URL")
                 } footer: {
-                    Text("Supports Surge (.sgmodule) and Quantumult X rewrite/filter URLs. Referenced JS scripts will be cached automatically.")
+                    Text("Supports Surge (.sgmodule / .module) URLs. Referenced JS scripts will be cached automatically.")
                 }
             } else {
                 Section {
@@ -114,11 +113,6 @@ public struct ImportModuleView: View {
             }
 
             Section("Options") {
-                FormPicker(
-                    String(localized: "Format"),
-                    options: AdBlockModuleFormat.allCases.map { FormPickerOption($0, $0.displayName) },
-                    selection: $format
-                )
                 FormItem(String(localized: "Name")) {
                     TextField(String(localized: "Optional (reads #!name)"), text: $name)
                         .multilineTextAlignment(.trailing)
@@ -222,13 +216,13 @@ public struct ImportModuleView: View {
                 _ = try await AdBlockModuleManager.importFromRemoteURL(
                     name: name.isEmpty ? nil : name,
                     urlString: urlString,
-                    format: format
+                    format: .surge
                 )
             case .localText:
                 _ = try await AdBlockModuleManager.importFromContent(
                     name: name.isEmpty ? nil : name,
                     content: contentText,
-                    format: format,
+                    format: .surge,
                     sourceType: .local
                 )
             }

@@ -306,7 +306,7 @@ public struct ModuleListView: View {
                 icon: "shield",
                 tint: .secondary,
                 title: String(localized: "Ready"),
-                subtitle: String(localized: "Import and enable a Surge or Quantumult X module to begin.")
+                subtitle: String(localized: "Import and enable a Surge module to begin.")
             )
         }
 

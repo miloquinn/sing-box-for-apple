@@ -9,9 +9,9 @@
         case modifiedRequest(MITMHTTPRequest)
     }
 
-    /// Bounded, short-lived JavaScriptCore runtime providing dual compatibility for
-    /// Surge (`$request`, `$response`, `$done`, `$argument`, `$persistentStore`, `$httpClient`, `$notification`, `$environment`)
-    /// and Quantumult X (`$prefs`, `$task.fetch`, `$notify`, `bodyBytes`).
+    /// Bounded, short-lived JavaScriptCore runtime for Surge MITM scripts
+    /// (`$request`, `$response`, `$done`, `$argument`, `$persistentStore`, `$httpClient`, `$notification`, `$environment`,
+    /// plus legacy `$prefs`, `$task.fetch`, `$notify`, `bodyBytes` script API shims).
     ///
     /// Designed for iOS 50MB NetworkExtension stability:
     /// - Serialized execution with fresh short-lived `JSContext` per run so JSC heap is reclaimed immediately.
@@ -223,13 +223,8 @@
 
             // Inject $response
             let resObj = JSValue(newObjectIn: ctx)!
-            if rule.isQuantumultX {
-                resObj.setObject(response.statusCode, forKeyedSubscript: "statusCode" as NSString)
-                resObj.setObject("HTTP/1.1 \(response.statusCode) \(response.reasonPhrase)", forKeyedSubscript: "status" as NSString)
-            } else {
-                resObj.setObject(response.statusCode, forKeyedSubscript: "status" as NSString)
-                resObj.setObject(response.statusCode, forKeyedSubscript: "statusCode" as NSString)
-            }
+            resObj.setObject(response.statusCode, forKeyedSubscript: "status" as NSString)
+            resObj.setObject(response.statusCode, forKeyedSubscript: "statusCode" as NSString)
             resObj.setObject(response.headersDictionary, forKeyedSubscript: "headers" as NSString)
 
             if rule.requiresBody {

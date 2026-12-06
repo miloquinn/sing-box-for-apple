@@ -5,7 +5,11 @@ import Foundation
 public enum AdBlockModuleFormat: Int, Codable, CaseIterable, Sendable {
     case auto = 0
     case surge = 1
-    case quantumultX = 2
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(Int.self)
+        self = AdBlockModuleFormat(rawValue: raw) ?? .surge
+    }
 
     public var displayName: String {
         switch self {
@@ -13,8 +17,6 @@ public enum AdBlockModuleFormat: Int, Codable, CaseIterable, Sendable {
             return String(localized: "Auto Detect")
         case .surge:
             return "Surge"
-        case .quantumultX:
-            return "Quantumult X"
         }
     }
 }
@@ -273,7 +275,6 @@ public struct AdBlockScriptRule: Codable, Equatable, Sendable {
     public var maxSize: Int?
     public var timeoutSeconds: Double
     public var argument: String?
-    public var isQuantumultX: Bool
 
     public init(
         name: String,
@@ -284,8 +285,7 @@ public struct AdBlockScriptRule: Codable, Equatable, Sendable {
         binaryBodyMode: Bool = false,
         maxSize: Int? = nil,
         timeoutSeconds: Double = 5.0,
-        argument: String? = nil,
-        isQuantumultX: Bool = false
+        argument: String? = nil
     ) {
         self.name = name
         self.type = type
@@ -296,7 +296,6 @@ public struct AdBlockScriptRule: Codable, Equatable, Sendable {
         self.maxSize = maxSize
         self.timeoutSeconds = timeoutSeconds
         self.argument = argument
-        self.isQuantumultX = isQuantumultX
     }
 }
 
@@ -520,52 +519,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
 
 public enum AdBlockModuleParser {
     public static func detectFormat(content: String, fileName: String? = nil) -> AdBlockModuleFormat {
-        if let fileName {
-            let lower = fileName.lowercased()
-            if lower.hasSuffix(".sgmodule") || lower.hasSuffix(".module") {
-                return .surge
-            }
-            if lower.hasSuffix(".qxrewrite") || lower.hasSuffix(".snippet") || lower.hasSuffix(".qx") {
-                return .quantumultX
-            }
-        }
-
-        let lines = content.components(separatedBy: .newlines)
-        var surgeScore = 0
-        var qxScore = 0
-
-        for rawLine in lines.prefix(200) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            let lower = line.lowercased()
-            if lower == "[rule]" || lower == "[url rewrite]" || lower == "[header rewrite]"
-                || lower == "[body rewrite]" || lower == "[map local]" || lower == "[script]"
-                || lower == "[host]"
-            {
-                surgeScore += 5
-            }
-            if lower == "[rewrite_local]" || lower == "[filter_local]" || lower == "[rewrite_remote]" || lower == "[filter_remote]" {
-                qxScore += 5
-            }
-            if lower.contains(" url script-response-body ") || lower.contains(" url script-request-header ")
-                || lower.contains(" url script-request-body ") || lower.contains(" url script-response-header ")
-                || lower.contains(" url reject") || lower.contains(" url 302 ") || lower.contains(" url 307 ")
-                || lower.contains(" url response-body ") || lower.contains(" url echo-response ")
-            {
-                qxScore += 3
-            }
-            if lower.hasPrefix("host-suffix,") || lower.hasPrefix("host,") || lower.hasPrefix("host-keyword,") || lower.hasPrefix("host-wildcard,") {
-                qxScore += 2
-            }
-            if lower.contains("script-path=") || lower.contains("requires-body=") || lower.contains("data-type=") {
-                surgeScore += 3
-            }
-            if lower.hasPrefix("domain-suffix,") || lower.hasPrefix("domain,") || lower.hasPrefix("domain-keyword,") {
-                surgeScore += 2
-            }
-        }
-
-        return qxScore > surgeScore ? .quantumultX : .surge
+        .surge
     }
 
     public static func parse(
@@ -574,13 +528,7 @@ public enum AdBlockModuleParser {
         fileName: String? = nil,
         customArguments: [String: String] = [:]
     ) -> ParsedAdBlockModule {
-        let resolved = format == .auto ? detectFormat(content: content, fileName: fileName) : format
-        switch resolved {
-        case .quantumultX:
-            return QuantumultXParser.parse(content: content, customArguments: customArguments)
-        case .surge, .auto:
-            return SurgeModuleParser.parse(content: content, customArguments: customArguments)
-        }
+        SurgeModuleParser.parse(content: content, customArguments: customArguments)
     }
 }
 

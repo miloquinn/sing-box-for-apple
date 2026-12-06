@@ -928,34 +928,6 @@
     "Application": {
       "shouldTranslate": false
     },
-    "Apply enabled Surge (.sgmodule) and Quantumult X rules non-invasively when the tunnel runs.": {
-      "localizations": {
-        "fa": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "قوانین فعال Surge (.sgmodule) و Quantumult X را بدون تغییر پیکربندی اصلی هنگام اجرای تونل اعمال می‌کند."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Применяет включённые правила Surge (.sgmodule) и Quantumult X при работе туннеля без изменения исходного профиля."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隧道运行时自动叠加已启用的 Surge（.sgmodule）和 Quantumult X 规则，不会修改原始配置。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隧道執行時自動套用已啟用的 Surge（.sgmodule）與 Quantumult X 規則，不會修改原始配置。"
-          }
-        }
-      }
-    },
     "Are you sure to import profile %@?": {
       "localizations": {
         "fa": {
@@ -7198,30 +7170,30 @@
         }
       }
     },
-    "Import and enable a Surge or Quantumult X module to begin.": {
+    "Import and enable a Surge module to begin.": {
       "localizations": {
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "یک ماژول Surge یا Quantumult X اضافه و فعال کنید."
+            "value": "یک ماژول Surge اضافه و فعال کنید."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Импортируйте и включите модуль Surge или Quantumult X."
+            "value": "Импортируйте и включите модуль Surge."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导入并启用 Surge 或 Quantumult X 模块即可开始去广告。"
+            "value": "导入并启用 Surge 模块即可开始去广告。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "匯入並啟用 Surge 或 Quantumult X 模組即可開始去廣告。"
+            "value": "匯入並啟用 Surge 模組即可開始去廣告。"
           }
         }
       }
@@ -14272,30 +14244,30 @@
         }
       }
     },
-    "Supports Surge (.sgmodule) and Quantumult X rewrite/filter URLs. Referenced JS scripts will be cached automatically.": {
+    "Supports Surge (.sgmodule / .module) URLs. Referenced JS scripts will be cached automatically.": {
       "localizations": {
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "از لینک‌های Surge (.sgmodule) و Quantumult X پشتیبانی می‌کند. اسکریپت‌های JS به‌صورت خودکار ذخیره می‌شوند."
+            "value": "از لینک‌های Surge (.sgmodule / .module) پشتیبانی می‌کند. اسکریپت‌های JS به‌صورت خودکار ذخیره می‌شوند."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Поддерживает ссылки Surge (.sgmodule) и Quantumult X. Указанные JS-скрипты кэшируются автоматически."
+            "value": "Поддерживает ссылки Surge (.sgmodule / .module). Указанные JS-скрипты кэшируются автоматически."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "支持 Surge（.sgmodule）与 Quantumult X 重写/分流链接，模块引用的 JS 脚本会自动下载缓存。"
+            "value": "支持 Surge（.sgmodule / .module）链接，模块引用的 JS 脚本会自动下载缓存。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "支援 Surge（.sgmodule）與 Quantumult X 重寫/分流連結，模組引用的 JS 腳本會自動下載快取。"
+            "value": "支援 Surge（.sgmodule / .module）連結，模組引用的 JS 腳本會自動下載快取。"
           }
         }
       }

@@ -97,7 +97,7 @@ public enum AdBlockModuleManager {
         }
 
         let uniqueID = UUID().uuidString.lowercased()
-        let ext = resolvedFormat == .quantumultX ? "conf" : "sgmodule"
+        let ext = "sgmodule"
         let relativePath = "adblock/modules/\(uniqueID).\(ext)"
 
         let module = AdBlockModule(

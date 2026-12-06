@@ -1,6 +1,6 @@
 # OKbox (sing-box-for-apple) Project Index
 
-基于 `sing-box-for-apple` 的 Apple 全平台客户端（应用名 `OKbox`，包名 `com.origo.singbox`），现已扩展支持 Surge（`.sgmodule`）与 Quantumult X（圈X）去广告模块、进程内本地 HTTPS MITM 解密/重写/JS 引擎及全量多语言（`en` / `zh-Hans` / `zh-Hant` / `ru` / `fa`）。
+基于 `sing-box-for-apple` 的 Apple 全平台客户端（应用名 `OKbox`，包名 `com.origo.singbox`），现已扩展支持 Surge（`.sgmodule` / `.module`）去广告模块、进程内本地 HTTPS MITM 解密/重写/JS 引擎及全量多语言（`en` / `zh-Hans` / `zh-Hant` / `ru` / `fa`）。
 
 ---
 
@@ -15,19 +15,18 @@ sing-box-for-apple/
 ├── Project.md                         # 项目结构与核心文件索引（本文件）
 │
 ├── Library/                           # 核心共享框架（App 与各 Extension 共用）
-│   ├── AdBlock/                       # [新增] Surge & 圈X 去广告模块存储、解析与配置编译
-│   │   ├── AdBlockModels.swift        # 统一中间表示 IR、格式自动识别与不可变运行时快照 ModuleRuntimeBundle
+│   ├── AdBlock/                       # [新增] Surge 去广告模块存储、解析与配置编译
+│   │   ├── AdBlockModels.swift        # 统一中间表示 IR 与不可变运行时快照 ModuleRuntimeBundle
 │   │   ├── AdBlockModule.swift        # GRDB 模块持久化模型与文件内容读写
 │   │   ├── AdBlockModuleManager.swift # 模块 CRUD、远端订阅更新、JS 脚本本地缓存与快照打包
 │   │   ├── SurgeModuleParser.swift    # Surge .sgmodule 全语法解析器（Rule/Host/Rewrite/MapLocal/Script/MITM）
-│   │   ├── QuantumultXParser.swift    # 圈X filter/rewrite/mitm 解析器（兼容有/无节区头）
 │   │   └── ProfileModuleCompiler.swift# 纯函数式 JSON5 配置编译器（零侵入注入 L1 拦截与防环 L2 MITM 路由）
 │   ├── MITM/                          # [新增] 进程内轻量级 HTTPS MITM 引擎（#if !os(tvOS)）
 │   │   ├── X509CertificateBuilder.swift # 零依赖 CryptoKit P-256 X.509 v3 Root CA / SAN 叶证书与 .mobileconfig 生成
 │   │   ├── CertificateAuthority.swift # CA 凭据存储/导出（.cer/.pem/.mobileconfig）与 LRU 内存动态签发器
 │   │   ├── HTTPCompression.swift      # 基于系统 Compression 的 gzip / deflate / br 限流解压器
 │   │   ├── RewriteEngine.swift        # 预编译正则重写引擎（Map Local / URL / Header / Body / jq）
-│   │   ├── ScriptRuntime.swift        # 基于 JavaScriptCore 的 Surge + 圈X 双兼容 JS 运行时（含二进制 Protobuf 支持）
+│   │   ├── ScriptRuntime.swift        # 基于 JavaScriptCore 的 Surge JS 运行时（含二进制 Protobuf 支持）
 │   │   └── MITMProxyServer.swift      # 基于 swift-nio + swift-nio-ssl 的单线程本地 MITM 代理与 SOCKS5 回源
 │   ├── Database/                      # GRDB SQLite 持久化层
 │   │   ├── Database.swift             # settings.db 初始化与迁移（profiles / preferences / remote_servers / adblock_modules）
@@ -86,8 +85,8 @@ sing-box-for-apple/
 | 能力领域 | 关键入口文件 | 说明 |
 | :--- | :--- | :--- |
 | 隧道启动与配置编译 | [ExtensionProfile.swift](Library/Network/ExtensionProfile.swift) → [ExtensionProvider.swift](Library/Network/ExtensionProvider.swift) | App 打包原始配置与 `ModuleRuntimeBundle`；Extension 动态绑定本地端口、编译最终配置，失败自动降级原始配置 |
-| Surge / 圈X 解析 | [SurgeModuleParser.swift](Library/AdBlock/SurgeModuleParser.swift) / [QuantumultXParser.swift](Library/AdBlock/QuantumultXParser.swift) | 统一输出 `ParsedAdBlockModule` 中间表示，自动提取 `[Rule]`、`[Host]`、Rewrite、MapLocal、Script 与 `[MITM]` |
+| Surge 模块解析 | [SurgeModuleParser.swift](Library/AdBlock/SurgeModuleParser.swift) | 输出 `ParsedAdBlockModule` 中间表示，自动提取 `[Rule]`、`[Host]`、Rewrite、MapLocal、Script 与 `[MITM]` |
 | 无侵入配置注入 | [ProfileModuleCompiler.swift](Library/AdBlock/ProfileModuleCompiler.swift) | 支持 JSON5；未启用模块时字节级零改动；启用 MITM 时自动注入防环逻辑规则与定向 UDP/443 QUIC 回退 |
 | 本地 HTTPS MITM | [MITMProxyServer.swift](Library/MITM/MITMProxyServer.swift) + [CertificateAuthority.swift](Library/MITM/CertificateAuthority.swift) | 单线程 NIO + BoringSSL 纯内存 TLS，未命中重写规则的流量零缓冲透传，命中 Body 重写带内存溢出保护 |
-| 重写与 JS 引擎 | [RewriteEngine.swift](Library/MITM/RewriteEngine.swift) + [ScriptRuntime.swift](Library/MITM/ScriptRuntime.swift) | 支持全部主流 reject/redirect/header/body/jq 规则及 Surge/圈X JS API（含 Protobuf `Uint8Array`） |
+| 重写与 JS 引擎 | [RewriteEngine.swift](Library/MITM/RewriteEngine.swift) + [ScriptRuntime.swift](Library/MITM/ScriptRuntime.swift) | 支持全部主流 reject/redirect/header/body/jq 规则及 Surge JS API（含 Protobuf `Uint8Array`） |
 | 模块管理界面 | [SettingView.swift](ApplicationLibrary/Views/Setting/SettingView.swift) → [ModuleListView.swift](ApplicationLibrary/Views/Module/ModuleListView.swift) | 原生 SwiftUI 表单，提供开关、导入、更新、规则明细及 Root CA 证书导出 |

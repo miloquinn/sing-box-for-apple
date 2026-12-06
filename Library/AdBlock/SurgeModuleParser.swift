@@ -595,8 +595,7 @@ public enum SurgeModuleParser {
             binaryBodyMode: binaryBodyMode,
             maxSize: maxSize,
             timeoutSeconds: max(1.0, min(timeout, 30.0)),
-            argument: argument,
-            isQuantumultX: false
+            argument: argument
         ))
     }
 

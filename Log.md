@@ -16,6 +16,8 @@
 - **`SurgeModuleParser` 规则参数与复合 `AND` 规则校验修复（`SurgeModuleParser.swift`）**：
   - 新增 `normalizeIPCIDR(_:isIPv6:)` 剥离 `IP-CIDR` / `IP-CIDR6` 尾部附带的 Surge 选项（如 `,no-resolve`）并基于 `inet_pton` 验证 IP 与掩码合法性，修复 sing-box 配置解析报 `bad bits after slash: "32,no-resolve"` 导致自动降级的问题。
   - `parseSimpleANDRule` 新增对嵌套 `NOT` / `OR` 及多目标条件组合的拒绝保护，防止将 `AND,((DOMAIN-KEYWORD,...),(DOMAIN-SUFFIX,...))` 误覆盖成整站域名封锁。
+- **精简移除 Quantumult X（圈X）模块支持**：
+  - 删除 `Library/AdBlock/QuantumultXParser.swift`，精简 `AdBlockModuleFormat` / `AdBlockModuleParser` / `AdBlockScriptRule` / `ScriptRuntime.swift` / `ImportModuleView.swift` / `ModuleListView.swift` / `Localizable.xcstrings` 及 `Project.md`，统一仅支持 Surge（`.sgmodule` / `.module`）模块格式（对历史已存格式值保持兼容解码）。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 
