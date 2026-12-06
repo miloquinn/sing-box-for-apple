@@ -10,8 +10,7 @@
     }
 
     /// Bounded, short-lived JavaScriptCore runtime for Surge MITM scripts
-    /// (`$request`, `$response`, `$done`, `$argument`, `$persistentStore`, `$httpClient`, `$notification`, `$environment`,
-    /// plus legacy `$prefs`, `$task.fetch`, `$notify`, `bodyBytes` script API shims).
+    /// (`$request`, `$response`, `$done`, `$argument`, `$persistentStore`, `$httpClient`, `$notification`, `$environment`, `bodyBytes`).
     ///
     /// Designed for iOS 50MB NetworkExtension stability:
     /// - Serialized execution with fresh short-lived `JSContext` per run so JSC heap is reclaimed immediately.
@@ -103,7 +102,12 @@
 
             ctx.evaluateScript(source)
 
-            let waitResult = semaphore.wait(timeout: .now() + rule.timeoutSeconds)
+            #if os(iOS)
+                let waitTimeout = min(rule.timeoutSeconds, 4.0)
+            #else
+                let waitTimeout = rule.timeoutSeconds
+            #endif
+            let waitResult = semaphore.wait(timeout: .now() + waitTimeout)
             if waitResult == .timedOut {
                 logHandler?("(mitm-js) request script '\(rule.name)' timed out")
                 return .passthrough
@@ -253,7 +257,12 @@
 
             ctx.evaluateScript(source)
 
-            let waitResult = semaphore.wait(timeout: .now() + rule.timeoutSeconds)
+            #if os(iOS)
+                let waitTimeout = min(rule.timeoutSeconds, 4.0)
+            #else
+                let waitTimeout = rule.timeoutSeconds
+            #endif
+            let waitResult = semaphore.wait(timeout: .now() + waitTimeout)
             if waitResult == .timedOut {
                 logHandler?("(mitm-js) response script '\(rule.name)' timed out")
                 return nil
@@ -392,7 +401,7 @@
             }
             ctx.setObject(httpFetchFn, forKeyedSubscript: "__sba_http_fetch" as NSString)
 
-            // Bootstrap shim defining console, $persistentStore, $prefs, $notification, $notify, $httpClient, $task, setTimeout
+            // Bootstrap shim defining Surge globals: console, $persistentStore, $notification, $httpClient, setTimeout
             let shim = """
             var console = {
                 log: function() { __sba_log(Array.prototype.slice.call(arguments).map(String).join(' ')); },
@@ -404,16 +413,9 @@
                 read: function(key) { var v = __sba_store_read(String(key)); return v === undefined ? null : v; },
                 write: function(val, key) { return __sba_store_write(val === null || val === undefined ? '' : String(val), String(key)); }
             };
-            var $prefs = {
-                valueForKey: function(key) { return $persistentStore.read(key); },
-                setValueForKey: function(val, key) { return $persistentStore.write(val, key); },
-                removeValueForKey: function(key) { return __sba_store_remove(String(key)); },
-                removeAllValues: function() { return true; }
-            };
             var $notification = {
                 post: function(t, s, b) { __sba_notify(String(t || ''), String(s || ''), String(b || '')); }
             };
-            var $notify = function(t, s, b) { __sba_notify(String(t || ''), String(s || ''), String(b || '')); };
             function __makeHTTPMethod(method) {
                 return function(opts, cb) {
                     var req = typeof opts === 'string' ? { url: opts, method: method } : Object.assign({}, opts, { method: method });
@@ -426,17 +428,6 @@
                 put: __makeHTTPMethod('PUT'),
                 delete: __makeHTTPMethod('DELETE'),
                 head: __makeHTTPMethod('HEAD')
-            };
-            var $task = {
-                fetch: function(opts) {
-                    return new Promise(function(resolve, reject) {
-                        var req = typeof opts === 'string' ? { url: opts, method: 'GET' } : opts;
-                        __sba_http_fetch(req, function(err, resp, body) {
-                            if (err) { reject({ error: String(err) }); }
-                            else { resolve({ statusCode: resp.statusCode, headers: resp.headers, body: body }); }
-                        });
-                    });
-                }
             };
             if (typeof setTimeout === 'undefined') {
                 var setTimeout = function(fn) { try { fn(); } catch(e) {} return 0; };

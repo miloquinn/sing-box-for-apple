@@ -233,7 +233,7 @@
 
         public init(bundle: ModuleRuntimeBundle, maxBodyBytes: Int? = nil) {
             #if os(iOS)
-                self.maxBodyBytes = maxBodyBytes ?? (2 * 1024 * 1024)
+                self.maxBodyBytes = maxBodyBytes ?? (1 * 1024 * 1024)
             #else
                 self.maxBodyBytes = maxBodyBytes ?? (16 * 1024 * 1024)
             #endif

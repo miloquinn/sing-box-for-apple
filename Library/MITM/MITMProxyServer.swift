@@ -170,7 +170,12 @@
         private let scriptDispatchQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.script-worker", qos: .userInitiated, attributes: .concurrent)
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
-        private let sslContextCache = SSLContextCache(maxEntries: 128)
+        #if os(iOS)
+            private let sslContextCache = SSLContextCache(maxEntries: 16)
+        #else
+            private let sslContextCache = SSLContextCache(maxEntries: 128)
+        #endif
+        private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let stats = MITMStatsCounter()
@@ -205,6 +210,9 @@
             let portBox = UpstreamPortBox(upstreamSocksPort)
             upstreamPortBox = portBox
             ca = try DynamicCertificateAuthority(credentials: credentials)
+            var upstreamTLS = TLSConfiguration.makeClientConfiguration()
+            upstreamTLS.applicationProtocols = ["http/1.1"]
+            upstreamSSLContext = try NIOSSLContext(configuration: upstreamTLS)
             rewriteEngine = RewriteEngine(bundle: bundle)
             scriptRuntime = ScriptRuntime(
                 workingPath: workingPath,
@@ -222,6 +230,7 @@
         public func start() throws -> Int {
             let ca = self.ca
             let sslContextCache = self.sslContextCache
+            let upstreamSSLContext = self.upstreamSSLContext
             let rewriteEngine = self.rewriteEngine
             let scriptRuntime = self.scriptRuntime
             let scriptDispatchQueue = self.scriptDispatchQueue
@@ -237,6 +246,7 @@
                         MITMConnectHandshakeHandler(
                             ca: ca,
                             sslContextCache: sslContextCache,
+                            upstreamSSLContext: upstreamSSLContext,
                             rewriteEngine: rewriteEngine,
                             scriptRuntime: scriptRuntime,
                             scriptDispatchQueue: scriptDispatchQueue,
@@ -344,6 +354,7 @@
 
         private let ca: DynamicCertificateAuthority
         private let sslContextCache: SSLContextCache
+        private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let scriptDispatchQueue: DispatchQueue
@@ -358,6 +369,7 @@
         init(
             ca: DynamicCertificateAuthority,
             sslContextCache: SSLContextCache,
+            upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
             scriptDispatchQueue: DispatchQueue,
@@ -367,6 +379,7 @@
         ) {
             self.ca = ca
             self.sslContextCache = sslContextCache
+            self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
             self.scriptDispatchQueue = scriptDispatchQueue
@@ -506,6 +519,7 @@
                         targetHost: effectiveHost,
                         targetPort: port,
                         isTLS: true,
+                        upstreamSSLContext: upstreamSSLContext,
                         rewriteEngine: rewriteEngine,
                         scriptRuntime: scriptRuntime,
                         scriptDispatchQueue: scriptDispatchQueue,
@@ -534,6 +548,7 @@
                     targetHost: effectiveHost,
                     targetPort: port,
                     isTLS: false,
+                    upstreamSSLContext: upstreamSSLContext,
                     rewriteEngine: rewriteEngine,
                     scriptRuntime: scriptRuntime,
                     scriptDispatchQueue: scriptDispatchQueue,
@@ -660,6 +675,7 @@
         private let targetHost: String
         private let targetPort: Int
         private let isTLS: Bool
+        private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let scriptDispatchQueue: DispatchQueue
@@ -677,6 +693,7 @@
             targetHost: String,
             targetPort: Int,
             isTLS: Bool,
+            upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
             scriptDispatchQueue: DispatchQueue,
@@ -687,6 +704,7 @@
             self.targetHost = targetHost
             self.targetPort = targetPort
             self.isTLS = isTLS
+            self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
             self.scriptDispatchQueue = scriptDispatchQueue
@@ -876,11 +894,8 @@
                                 var handlers: [ChannelHandler] = []
                                 if request.isTLS {
                                     do {
-                                        var clientTLS = TLSConfiguration.makeClientConfiguration()
-                                        clientTLS.applicationProtocols = ["http/1.1"]
-                                        let sslCtx = try NIOSSLContext(configuration: clientTLS)
                                         let sni = self.isIPAddress(request.host) ? nil : request.host
-                                        let sslHandler = try NIOSSLClientHandler(context: sslCtx, serverHostname: sni)
+                                        let sslHandler = try NIOSSLClientHandler(context: self.upstreamSSLContext, serverHostname: sni)
                                         handlers.append(sslHandler)
                                     } catch {
                                         self.logHandler?("(mitm) upstream TLS init error: \(error)")
