@@ -286,6 +286,10 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             options.oomKillerDisabled = !((effectiveOptions["oomKillerKillConnections"] as? NSNumber)?.boolValue ?? false)
         #else
             options.oomKillerEnabled = true
+            #if os(iOS)
+                options.goMemoryLimit = 32 * 1024 * 1024
+                options.goGCPercent = 35
+            #endif
         #endif
         options.powerReportEnabled = (effectiveOptions["powerReportEnabled"] as? NSNumber)?.boolValue ?? false
 
@@ -367,10 +371,22 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #endif
     }
 
+    private func applyIOSGoMemoryTuning(mitmActive: Bool) {
+        #if os(iOS)
+            if mitmActive {
+                LibboxSetGoMemoryTuning(24 * 1024 * 1024, 25)
+                writeMessage("(mitm) Go memory tuning applied: GOMEMLIMIT=24MB, GOGC=25", level: .info)
+            } else {
+                LibboxSetGoMemoryTuning(32 * 1024 * 1024, 35)
+            }
+        #endif
+    }
+
     private func prepareCompiledConfig(rawConfig: String) -> (configContent: String, didModify: Bool) {
         stopMITMProxy()
 
         guard let bundleData = tunnelOptions?[ModuleRuntimeBundle.startOptionsKey] as? Data else {
+            applyIOSGoMemoryTuning(mitmActive: false)
             setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
             return (rawConfig, false)
         }
@@ -378,12 +394,14 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         do {
             bundle = try ModuleRuntimeBundle.decodeData(bundleData)
         } catch {
+            applyIOSGoMemoryTuning(mitmActive: false)
             writeMessage("(adblock) decode runtime bundle failed, using raw config: \(error.localizedDescription)", level: .warn)
             setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
             return (rawConfig, false)
         }
 
         guard !bundle.isEffectivelyEmpty else {
+            applyIOSGoMemoryTuning(mitmActive: false)
             setAdBlockStatus(AdBlockRuntimeStatus(state: .inactive))
             return (rawConfig, false)
         }
@@ -448,6 +466,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             } else {
                 runtimeState = .inactive
             }
+            applyIOSGoMemoryTuning(mitmActive: compiled.appliedMITMRouting)
             setAdBlockStatus(AdBlockRuntimeStatus(
                 state: runtimeState,
                 mitmActive: compiled.appliedMITMRouting,
@@ -460,6 +479,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             return (compiled.configContent, compiled.didModify)
         } catch {
             stopMITMProxy()
+            applyIOSGoMemoryTuning(mitmActive: false)
             setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
             writeMessage("(adblock) compile failed, falling back to raw config: \(error.localizedDescription)", level: .warn)
             return (rawConfig, false)

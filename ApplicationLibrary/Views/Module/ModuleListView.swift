@@ -16,6 +16,7 @@ public struct ModuleListView: View {
         @State private var caTrustStatus: MITMCATrustStatus = .notGenerated
     #endif
     @State private var runtimeStatus: AdBlockRuntimeStatus?
+    @State private var appHostMap: [String: String] = [:]
     @State private var modules: [AdBlockModule] = []
     @State private var showImportSheet = false
     @State private var alert: AlertState?
@@ -232,7 +233,7 @@ public struct ModuleListView: View {
         // MARK: - Section 2.5: Swipt-style Per-App Blocking Records
 
         private var recordsSection: some View {
-            let records = runtimeStatus?.appRecords ?? []
+            let records = resolvedAppRecords(from: runtimeStatus?.appRecords ?? [])
             return Section {
                 if records.isEmpty {
                     HStack(spacing: 10) {
@@ -465,6 +466,7 @@ public struct ModuleListView: View {
         } catch {
             alert = AlertState(action: "load modules", error: error)
         }
+        appHostMap = await AdBlockModuleManager.loadAppHostMap()
         await refreshStatusOnly()
         isLoading = false
     }
@@ -545,6 +547,59 @@ public struct ModuleListView: View {
             alert = AlertState(action: "delete module", error: error)
         }
     }
+
+    #if !os(tvOS)
+        private func lookupAppHostMap(_ rawHost: String) -> String? {
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !host.isEmpty else { return nil }
+            if let exact = appHostMap[host] {
+                return exact
+            }
+            var candidate = host
+            while let dot = candidate.firstIndex(of: ".") {
+                candidate = String(candidate[candidate.index(after: dot)...])
+                if !candidate.contains(".") { break }
+                if let mapped = appHostMap[candidate] {
+                    return mapped
+                }
+            }
+            return nil
+        }
+
+        private func resolvedAppRecords(from rawRecords: [AdBlockAppRecord]) -> [AdBlockAppRecord] {
+            guard !rawRecords.isEmpty, !appHostMap.isEmpty else {
+                return rawRecords
+            }
+            var merged: [String: AdBlockAppRecord] = [:]
+            for record in rawRecords {
+                let resolvedName = lookupAppHostMap(record.appName)
+                    ?? record.recentEvents.lazy.compactMap { lookupAppHostMap($0.host) }.first
+                    ?? record.appName
+                if var existing = merged[resolvedName] {
+                    existing.hitCount += record.hitCount
+                    if record.lastHitAt > existing.lastHitAt {
+                        existing.lastHitAt = record.lastHitAt
+                    }
+                    existing.recentEvents.append(contentsOf: record.recentEvents)
+                    existing.recentEvents.sort { $0.timestamp > $1.timestamp }
+                    if existing.recentEvents.count > 20 {
+                        existing.recentEvents = Array(existing.recentEvents.prefix(20))
+                    }
+                    merged[resolvedName] = existing
+                } else {
+                    var copy = record
+                    copy.appName = resolvedName
+                    merged[resolvedName] = copy
+                }
+            }
+            return merged.values.sorted {
+                if $0.hitCount != $1.hitCount {
+                    return $0.hitCount > $1.hitCount
+                }
+                return $0.lastHitAt > $1.lastHitAt
+            }
+        }
+    #endif
 
     private func reloadServiceIfConnected() async {
         guard let profile = environments.extensionProfile, profile.status.isConnected else {

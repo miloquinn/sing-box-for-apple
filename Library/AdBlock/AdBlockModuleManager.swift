@@ -318,15 +318,15 @@ public enum AdBlockModuleManager {
                 for excluded in parsed.mitmExcludedHostnames where seenMITMExcluded.insert(excluded).inserted {
                     bundle.mitmExcludedHostnames.append(excluded)
                 }
-                for (host, appLabel) in parsed.appHostMap where bundle.appHostMap[host] == nil {
-                    bundle.appHostMap[host] = appLabel
-                }
             } catch {
                 logger.warning("skip unreadable module \(module.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
 
         if mitmEnabled {
+            if !bundle.mitmHostnames.isEmpty {
+                pruneUnmatchedMITMHostnames(in: &bundle)
+            }
             #if !os(tvOS)
                 bundle.caCredentials = CertificateAuthorityStore.loadCredentials()
                 // Note: scripts are loaded lazily on demand inside Extension from the shared App Group cache,
@@ -335,6 +335,191 @@ public enum AdBlockModuleManager {
         }
 
         return bundle
+    }
+
+    /// Loads `host -> appName` mappings on demand in the main app process so the 50 MB NetworkExtension
+    /// does not need to keep thousands of UI-only label entries resident in memory.
+    public nonisolated static func loadAppHostMap() async -> [String: String] {
+        guard let enabledModules = try? await listEnabled() else {
+            return [:]
+        }
+        var map: [String: String] = [:]
+        for module in enabledModules {
+            if let parsed = try? await module.parseContentAsync() {
+                for (host, appLabel) in parsed.appHostMap where map[host] == nil {
+                    map[host] = appLabel
+                }
+            }
+        }
+        return map
+    }
+
+    private nonisolated static func pruneUnmatchedMITMHostnames(in bundle: inout ModuleRuntimeBundle) {
+        let beforeCount = bundle.mitmHostnames.count
+        let urlPatterns = bundle.urlRewrites.map(\.pattern)
+            + bundle.headerRewrites.map(\.urlPattern)
+            + bundle.bodyRewrites.map(\.urlPattern)
+            + bundle.mapLocals.map(\.urlPattern)
+            + bundle.scripts.map(\.urlPattern)
+
+        guard !urlPatterns.isEmpty else {
+            bundle.mitmHostnames.removeAll()
+            logger.info("pruned MITM hostnames: \(beforeCount) -> 0 (no active rewrite/script rules)")
+            return
+        }
+
+        struct HostMatcher {
+            let regex: NSRegularExpression
+            let unescapedRaw: String
+        }
+
+        var seenPatterns = Set<String>()
+        var matchers: [HostMatcher] = []
+        let sentinelHost = "__okbox_probe_nomatch__.invalid"
+
+        for rawPattern in urlPatterns {
+            guard let hostRegexString = extractHostRegexString(fromURLPattern: rawPattern) else {
+                logger.info("skip MITM hostname pruning: rule pattern without explicit host prefix")
+                return
+            }
+            guard seenPatterns.insert(hostRegexString).inserted else { continue }
+            guard let compiled = try? NSRegularExpression(
+                pattern: "^(?:\(hostRegexString))(?::\\d+)?$",
+                options: [.caseInsensitive]
+            ) else {
+                logger.info("skip MITM hostname pruning: failed to compile host regex")
+                return
+            }
+            let sentinelRange = NSRange(sentinelHost.startIndex ..< sentinelHost.endIndex, in: sentinelHost)
+            if compiled.firstMatch(in: sentinelHost, options: [], range: sentinelRange) != nil {
+                logger.info("skip MITM hostname pruning: catch-all host regex detected")
+                return
+            }
+            let unescaped = hostRegexString.replacingOccurrences(of: "\\.", with: ".").lowercased()
+            matchers.append(HostMatcher(regex: compiled, unescapedRaw: unescaped))
+        }
+
+        let filtered = bundle.mitmHostnames.filter { rawHost in
+            let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return false }
+            if trimmed == "*" || trimmed.hasPrefix("*:") {
+                return true
+            }
+            let hostOnly: String
+            if let colon = trimmed.lastIndex(of: ":"), !trimmed[trimmed.index(after: colon)...].contains("]") {
+                let portPart = trimmed[trimmed.index(after: colon)...]
+                if portPart.allSatisfy(\.isNumber) {
+                    hostOnly = String(trimmed[..<colon])
+                } else {
+                    hostOnly = trimmed
+                }
+            } else {
+                hostOnly = trimmed
+            }
+
+            if hostOnly.contains("*") {
+                var probes: [String] = []
+                if hostOnly.hasPrefix("*.") {
+                    let suffix = String(hostOnly.dropFirst(2))
+                    probes.append("sub.\(suffix)")
+                    probes.append(suffix)
+                    if !suffix.isEmpty, matchers.contains(where: { $0.unescapedRaw.contains(suffix) }) {
+                        return true
+                    }
+                } else {
+                    probes.append(hostOnly.replacingOccurrences(of: "*", with: "sub"))
+                    probes.append(hostOnly.replacingOccurrences(of: "*", with: ""))
+                    let literalFragments = hostOnly.split(separator: "*").map(String.init).filter { $0.contains(".") }
+                    if literalFragments.contains(where: { frag in matchers.contains { $0.unescapedRaw.contains(frag) } }) {
+                        return true
+                    }
+                }
+                for probe in probes where !probe.isEmpty {
+                    let range = NSRange(probe.startIndex ..< probe.endIndex, in: probe)
+                    if matchers.contains(where: { $0.regex.firstMatch(in: probe, options: [], range: range) != nil }) {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            let range = NSRange(hostOnly.startIndex ..< hostOnly.endIndex, in: hostOnly)
+            return matchers.contains { $0.regex.firstMatch(in: hostOnly, options: [], range: range) != nil }
+        }
+
+        bundle.mitmHostnames = filtered
+        logger.info("pruned MITM hostnames: \(beforeCount) -> \(filtered.count)")
+    }
+
+    private nonisolated static let schemePrefixRegex = try? NSRegularExpression(
+        pattern: "^\\^?(?:\\(\\?:https\\?\\)|https?\\??)(?::|\\\\:)(?://|\\\\/\\\\/)",
+        options: [.caseInsensitive]
+    )
+
+    private nonisolated static func extractHostRegexString(fromURLPattern pattern: String) -> String? {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let prefixRegex = schemePrefixRegex else { return nil }
+        let fullRange = NSRange(trimmed.startIndex ..< trimmed.endIndex, in: trimmed)
+        guard let prefixMatch = prefixRegex.firstMatch(in: trimmed, options: [], range: fullRange),
+              let swiftPrefixRange = Range(prefixMatch.range, in: trimmed)
+        else {
+            return nil
+        }
+
+        let rest = String(trimmed[swiftPrefixRange.upperBound...])
+        var hostChars: [Character] = []
+        var bracketDepth = 0
+        var parenDepth = 0
+        var escaped = false
+
+        for ch in rest {
+            if escaped {
+                if bracketDepth == 0 && parenDepth == 0 && ch == "/" {
+                    if hostChars.last == "\\" {
+                        hostChars.removeLast()
+                    }
+                    break
+                }
+                hostChars.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                hostChars.append(ch)
+                escaped = true
+                continue
+            }
+            if bracketDepth == 0 {
+                if ch == "[" {
+                    bracketDepth += 1
+                    hostChars.append(ch)
+                    continue
+                }
+                if ch == "(" {
+                    parenDepth += 1
+                    hostChars.append(ch)
+                    continue
+                }
+                if ch == ")" {
+                    if parenDepth == 0 {
+                        return nil
+                    }
+                    parenDepth -= 1
+                    hostChars.append(ch)
+                    continue
+                }
+                if parenDepth == 0 && (ch == "/" || ch == "?" || ch == "$") {
+                    break
+                }
+            } else if ch == "]" {
+                bracketDepth -= 1
+            }
+            hostChars.append(ch)
+        }
+
+        guard bracketDepth == 0, parenDepth == 0 else { return nil }
+        let hostPattern = String(hostChars).trimmingCharacters(in: .whitespacesAndNewlines)
+        return hostPattern.isEmpty ? nil : hostPattern
     }
 
     // MARK: - Networking Helper

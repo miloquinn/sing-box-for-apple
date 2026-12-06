@@ -18,6 +18,8 @@
     public final class ScriptRuntime: @unchecked Sendable {
         private let executionQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.js", qos: .userInitiated)
         private var sharedVM: JSVirtualMachine?
+        private var idleCleanupWorkItem: DispatchWorkItem?
+        private static let idleVMTimeoutSeconds: TimeInterval = 45
         private let storeLock = NSLock()
         private var kvStore: [String: String] = [:]
         private let storeFileURL: URL?
@@ -45,12 +47,25 @@
         }
 
         private func ensureVirtualMachine() -> JSVirtualMachine? {
+            idleCleanupWorkItem?.cancel()
+            idleCleanupWorkItem = nil
             if let vm = sharedVM {
                 return vm
             }
             let vm = JSVirtualMachine()
             sharedVM = vm
             return vm
+        }
+
+        private func scheduleIdleVMCleanupLocked() {
+            idleCleanupWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.sharedVM = nil
+                self.idleCleanupWorkItem = nil
+            }
+            idleCleanupWorkItem = workItem
+            executionQueue.asyncAfter(deadline: .now() + Self.idleVMTimeoutSeconds, execute: workItem)
         }
 
         // MARK: - Request Script
@@ -77,6 +92,7 @@
             }
             defer {
                 JSGarbageCollect(ctx.jsGlobalContextRef)
+                scheduleIdleVMCleanupLocked()
             }
 
             let semaphore = DispatchSemaphore(value: 0)
@@ -225,6 +241,7 @@
             }
             defer {
                 JSGarbageCollect(ctx.jsGlobalContextRef)
+                scheduleIdleVMCleanupLocked()
             }
 
             let semaphore = DispatchSemaphore(value: 0)
