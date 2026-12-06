@@ -22,6 +22,9 @@
   - 模块解析结果按文件大小与修改时间缓存在共享目录 `adblock/parsed_cache/`，且移除启动时全量塞入 `bundle.scriptSources` 的 XPC 传输（改为 `RewriteEngine` 命中时懒加载共享目录缓存的 JS），`RewriteEngine` 改为 `LazyRegex` + `hostHint` 按域名快速跳过，显著缩短点击“开始”耗时并降低 50MB 扩展内存占用。
   - `ExtensionProvider.stopService` 调整为先关闭 `commandServer` 再停止 `mitmProxyServer`，`startService` 针对 `initialize cache-file: timeout` 增加最多 4 次退避重试。
   - `SurgeModuleParser` 与 `RewriteEngine` 建立 `# > AppName` 主机映射及主流 App/广告 SDK 归类，`ModuleListView` 新增仿 Swipt 风格“拦截记录”列表（按 App 汇总拦截次数、时间与最近请求明细，支持清空），并在状态卡常驻展示已解密与已拦截计数。
+- **TUN 真实流量 TLS SNI 提取与 `cache.db` 重载释放修复（`MITMProxyServer.swift`、`ExtensionProvider.swift`）**：
+  - 修复非 FakeIP 模式下 `sing-box` 向 `__sba_mitm_out` 发送 `CONNECT <IP>:443` 导致 `isMITMTarget(host:)` 用 IP 匹配永远失败、MITM 100% 穿透的问题：在 `MITMConnectHandshakeHandler` 中直接从 TLS ClientHello（含分包缓冲）解析 RFC 6066 SNI 或明文 HTTP `Host` 头作为真实目标域名进行 MITM 签发与规则匹配。
+  - `reloadServiceLocked()` 启动新服务前主动调用 `commandServer?.closeService()`，并在 `cache-file: timeout` 重试前先释放旧服务以消除 Tailscale 等端点关闭期间引发的 `cache.db` 文件锁超时。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 

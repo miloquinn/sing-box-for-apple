@@ -516,8 +516,9 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             } catch {
                 let message = error.localizedDescription.lowercased()
                 if attempt < maxAttempts, message.contains("cache-file"), message.contains("timeout") {
-                    writeMessage("(packet-tunnel) cache-file lock busy (attempt \(attempt)/\(maxAttempts)), retrying...", level: .warn)
-                    Thread.sleep(forTimeInterval: 0.6)
+                    writeMessage("(packet-tunnel) cache-file lock busy (attempt \(attempt)/\(maxAttempts)), closing & retrying...", level: .warn)
+                    try? server.closeService()
+                    Thread.sleep(forTimeInterval: 0.8)
                     continue
                 }
                 throw error
@@ -565,6 +566,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         defer {
             reasserting = false
         }
+        try? commandServer?.closeService()
         try startService()
     }
 

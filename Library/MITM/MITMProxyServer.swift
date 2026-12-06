@@ -353,6 +353,7 @@
 
         private var state: State = .awaitingConnect
         private var headerBuffer = Data()
+        private var payloadBuffer: ByteBuffer?
 
         init(
             ca: DynamicCertificateAuthority,
@@ -447,22 +448,62 @@
             port: Int,
             firstChunk: ByteBuffer
         ) {
-            guard firstChunk.readableBytes > 0, let firstByte = firstChunk.getBytes(at: firstChunk.readerIndex, length: 1)?.first else {
+            var workingChunk: ByteBuffer
+            if var existing = payloadBuffer {
+                var incoming = firstChunk
+                existing.writeBuffer(&incoming)
+                workingChunk = existing
+            } else {
+                workingChunk = firstChunk
+            }
+
+            guard workingChunk.readableBytes > 0,
+                  let firstByte = workingChunk.getBytes(at: workingChunk.readerIndex, length: 1)?.first
+            else {
                 return
             }
 
+            // If TLS ClientHello arrives split across TCP segments, buffer until full record (or 16 KB cap) before SNI inspection.
+            if firstByte == 0x16 {
+                let neededBytes: Int
+                if workingChunk.readableBytes >= 5,
+                   let lenBytes = workingChunk.getBytes(at: workingChunk.readerIndex + 3, length: 2)
+                {
+                    let recordLen = (Int(lenBytes[0]) << 8) | Int(lenBytes[1])
+                    neededBytes = min(5 + recordLen, 16384)
+                } else {
+                    neededBytes = 5
+                }
+                if workingChunk.readableBytes < neededBytes && workingChunk.readableBytes < 16384 {
+                    payloadBuffer = workingChunk
+                    return
+                }
+            }
+            payloadBuffer = nil
+
             state = .upgraded
             let pipeline = context.pipeline
-            let shouldMITM = rewriteEngine.isMITMTarget(host: host)
+
+            // sing-box dials __sba_mitm_out with the resolved IP in HTTP CONNECT; extract real domain from TLS SNI / HTTP Host.
+            let effectiveHost: String
+            if firstByte == 0x16 {
+                effectiveHost = extractTLSSNI(from: workingChunk) ?? host
+            } else if looksLikePlainHTTP(workingChunk) {
+                effectiveHost = extractHTTPHost(from: workingChunk) ?? host
+            } else {
+                effectiveHost = host
+            }
+
+            let shouldMITM = rewriteEngine.isMITMTarget(host: effectiveHost)
 
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
                 do {
-                    let sslContext = try sslContextCache.context(for: host, using: ca)
+                    let sslContext = try sslContextCache.context(for: effectiveHost, using: ca)
                     let sslHandler = NIOSSLServerHandler(context: sslContext)
 
                     let exchangeHandler = MITMHTTPExchangeHandler(
-                        targetHost: host,
+                        targetHost: effectiveHost,
                         targetPort: port,
                         isTLS: true,
                         rewriteEngine: rewriteEngine,
@@ -479,18 +520,18 @@
                         HTTPResponseEncoder(),
                         exchangeHandler,
                     ])
-                    context.fireChannelRead(wrapInboundOut(firstChunk))
+                    context.fireChannelRead(wrapInboundOut(workingChunk))
                     _ = pipeline.removeHandler(self)
                     return
                 } catch {
-                    logHandler?("(mitm) cert/TLS init failed for \(host): \(error), falling back to raw tunnel")
+                    logHandler?("(mitm) cert/TLS init failed for \(effectiveHost): \(error), falling back to raw tunnel")
                 }
             }
 
             // Plain HTTP detection
-            if shouldMITM && looksLikePlainHTTP(firstChunk) {
+            if shouldMITM && looksLikePlainHTTP(workingChunk) {
                 let exchangeHandler = MITMHTTPExchangeHandler(
-                    targetHost: host,
+                    targetHost: effectiveHost,
                     targetPort: port,
                     isTLS: false,
                     rewriteEngine: rewriteEngine,
@@ -506,7 +547,7 @@
                         HTTPResponseEncoder(),
                         exchangeHandler,
                     ])
-                    context.fireChannelRead(wrapInboundOut(firstChunk))
+                    context.fireChannelRead(wrapInboundOut(workingChunk))
                     _ = pipeline.removeHandler(self)
                 } catch {
                     context.close(promise: nil)
@@ -516,10 +557,10 @@
 
             // Fallback: transparent raw TCP tunnel to upstream SOCKS5 (zero decryption, zero breakage)
             let rawTunnel = RawSOCKSTunnelHandler(
-                targetHost: host,
+                targetHost: effectiveHost,
                 targetPort: port,
                 upstreamPortBox: upstreamPortBox,
-                initialData: firstChunk
+                initialData: workingChunk
             )
             do {
                 try pipeline.syncOperations.addHandler(rawTunnel)
@@ -527,6 +568,79 @@
             } catch {
                 context.close(promise: nil)
             }
+        }
+
+        private func extractTLSSNI(from buf: ByteBuffer) -> String? {
+            let count = min(buf.readableBytes, 16384)
+            guard count >= 43, let bytes = buf.getBytes(at: buf.readerIndex, length: count) else {
+                return nil
+            }
+            guard bytes[0] == 0x16, bytes[5] == 0x01 else { return nil }
+
+            var pos = 43
+            guard pos < count else { return nil }
+            let sessionIDLen = Int(bytes[pos])
+            pos += 1 + sessionIDLen
+
+            guard pos + 2 <= count else { return nil }
+            let cipherSuitesLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+            pos += 2 + cipherSuitesLen
+
+            guard pos + 1 <= count else { return nil }
+            let compMethodsLen = Int(bytes[pos])
+            pos += 1 + compMethodsLen
+
+            guard pos + 2 <= count else { return nil }
+            let extsLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+            pos += 2
+            let extsEnd = min(count, pos + extsLen)
+
+            while pos + 4 <= extsEnd {
+                let extType = (UInt16(bytes[pos]) << 8) | UInt16(bytes[pos + 1])
+                let extLen = (Int(bytes[pos + 2]) << 8) | Int(bytes[pos + 3])
+                pos += 4
+                guard pos + extLen <= extsEnd else { break }
+
+                if extType == 0x0000, extLen >= 2 {
+                    let listLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+                    var sPos = pos + 2
+                    let sEnd = min(pos + extLen, sPos + listLen)
+                    while sPos + 3 <= sEnd {
+                        let nameType = bytes[sPos]
+                        let nameLen = (Int(bytes[sPos + 1]) << 8) | Int(bytes[sPos + 2])
+                        sPos += 3
+                        guard sPos + nameLen <= sEnd else { break }
+                        if nameType == 0x00,
+                           let sni = String(data: Data(bytes[sPos ..< sPos + nameLen]), encoding: .utf8)?
+                               .trimmingCharacters(in: .whitespacesAndNewlines)
+                               .lowercased(),
+                           !sni.isEmpty
+                        {
+                            return sni
+                        }
+                        sPos += nameLen
+                    }
+                }
+                pos += extLen
+            }
+            return nil
+        }
+
+        private func extractHTTPHost(from buf: ByteBuffer) -> String? {
+            let sampleLen = min(buf.readableBytes, 4096)
+            guard let text = buf.getString(at: buf.readerIndex, length: sampleLen) else { return nil }
+            for line in text.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("host:") {
+                    var value = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if value.hasPrefix("["), let close = value.firstIndex(of: "]") {
+                        value = String(value[value.index(after: value.startIndex) ..< close])
+                    } else if let colon = value.lastIndex(of: ":") {
+                        value = String(value[..<colon])
+                    }
+                    return value.isEmpty ? nil : value
+                }
+            }
+            return nil
         }
 
         private func looksLikePlainHTTP(_ buf: ByteBuffer) -> Bool {
