@@ -9,6 +9,7 @@
 - **iOS 浏览器一键下载安装证书（`CertificateAuthority.swift`、`MITMCertificateView.swift`、`Localizable.xcstrings`）**：
   - 新增 `MITMCertificateInstallServer`（基于 `Network` 框架的临时回环 HTTP 服务 `127.0.0.1:<随机端口>`），返回 `Content-Type: application/x-apple-aspen-config` 响应头，并在拉起 Safari 前申请 `UIApplication.beginBackgroundTask` 保活（空闲 30 秒自动关闭）。
   - iOS 端“安装与导出”主按钮改为“通过浏览器安装证书”，点击直接跳转 Safari 触发系统配置描述文件下载弹窗，无需先保存到“文件”App；随后按系统指引进入“设置 → 通用 → VPN 与设备管理”安装并在“证书信任设置”开启完全信任即可。
+  - 若设备本地保留了旧版 `Origo-B` 未信任的持久化 Root CA 凭据，在刷新信任状态或拉起浏览器安装时会自动迁移重签为 `OKbox MITM Root CA`，并将 `.mobileconfig` 的 `PayloadIdentifier` 统一更新为 `com.okbox.mitm.*`。
 
 ## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
 

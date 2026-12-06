@@ -28,6 +28,11 @@
         @discardableResult
         public static func ensureCredentials(commonName: String = "OKbox MITM Root CA") throws -> MITMCACredentials {
             if let existing = loadCredentials() {
+                if existing.commonName.localizedCaseInsensitiveContains("Origo-B"),
+                   !evaluateSystemTrust(for: existing)
+                {
+                    return try regenerateCredentials(commonName: commonName)
+                }
                 return existing
             }
             return try regenerateCredentials(commonName: commonName)
@@ -128,7 +133,10 @@
         }
 
         public static func mobileConfigData() throws -> Data {
-            let creds = try ensureCredentials()
+            var creds = try ensureCredentials()
+            if creds.commonName.localizedCaseInsensitiveContains("Origo-B") {
+                creds = try regenerateCredentials()
+            }
             return X509CertificateBuilder.generateMobileConfig(
                 caCertDER: creds.certificateDER,
                 displayName: creds.commonName

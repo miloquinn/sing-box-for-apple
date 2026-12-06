@@ -240,12 +240,23 @@
         private func refreshTrustStatus() async {
             isCheckingTrust = true
             defer { isCheckingTrust = false }
-            let loaded = CertificateAuthorityStore.loadCredentials()
-            let evaluated = await BlockingIO.run {
-                CertificateAuthorityStore.trustStatus()
+            let result: (MITMCACredentials?, MITMCATrustStatus) = await BlockingIO.run {
+                var loaded = CertificateAuthorityStore.loadCredentials()
+                var evaluated: MITMCATrustStatus = loaded.map {
+                    CertificateAuthorityStore.evaluateSystemTrust(for: $0) ? .trusted : .notTrusted
+                } ?? .notGenerated
+                if let existing = loaded,
+                   evaluated == .notTrusted,
+                   existing.commonName.localizedCaseInsensitiveContains("Origo-B"),
+                   let migrated = try? CertificateAuthorityStore.regenerateCredentials()
+                {
+                    loaded = migrated
+                    evaluated = CertificateAuthorityStore.evaluateSystemTrust(for: migrated) ? .trusted : .notTrusted
+                }
+                return (loaded, evaluated)
             }
-            credentials = loaded
-            trustStatus = evaluated
+            credentials = result.0
+            trustStatus = result.1
             onChange()
         }
 

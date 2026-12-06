@@ -170,7 +170,7 @@
                         <key>PayloadDisplayName</key>
                         <string>\(escapedName)</string>
                         <key>PayloadIdentifier</key>
-                        <string>com.origo.singbox.mitm.ca.\(certUUID)</string>
+                        <string>com.okbox.mitm.ca.\(certUUID)</string>
                         <key>PayloadType</key>
                         <string>com.apple.security.root</string>
                         <key>PayloadUUID</key>
@@ -184,7 +184,7 @@
                 <key>PayloadDisplayName</key>
                 <string>\(escapedName)</string>
                 <key>PayloadIdentifier</key>
-                <string>com.origo.singbox.mitm.profile.\(rootUUID)</string>
+                <string>com.okbox.mitm.profile.\(rootUUID)</string>
                 <key>PayloadRemovalDisallowed</key>
                 <false/>
                 <key>PayloadType</key>
