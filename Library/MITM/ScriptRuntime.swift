@@ -21,11 +21,15 @@
         private let storeLock = NSLock()
         private var kvStore: [String: String] = [:]
         private let storeFileURL: URL?
-        private let upstreamProxyPort: Int?
+        private let upstreamProxyPortProvider: () -> Int?
         private let logHandler: ((String) -> Void)?
 
-        public init(workingPath: String? = nil, upstreamProxyPort: Int? = nil, logHandler: ((String) -> Void)? = nil) {
-            self.upstreamProxyPort = upstreamProxyPort
+        public convenience init(workingPath: String? = nil, upstreamProxyPort: Int? = nil, logHandler: ((String) -> Void)? = nil) {
+            self.init(workingPath: workingPath, upstreamProxyPortProvider: { upstreamProxyPort }, logHandler: logHandler)
+        }
+
+        public init(workingPath: String? = nil, upstreamProxyPortProvider: @escaping () -> Int?, logHandler: ((String) -> Void)? = nil) {
+            self.upstreamProxyPortProvider = upstreamProxyPortProvider
             self.logHandler = logHandler
             if let workingPath, !workingPath.isEmpty {
                 let url = URL(fileURLWithPath: workingPath).appendingPathComponent("adblock_kvstore.json")
@@ -586,7 +590,7 @@
             }
 
             let config = URLSessionConfiguration.ephemeral
-            if let port = upstreamProxyPort, port > 0, port <= Int(UInt16.max) {
+            if let port = upstreamProxyPortProvider(), port > 0, port <= Int(UInt16.max) {
                 if #available(iOS 17.0, macOS 14.0, *) {
                     if let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) {
                         config.proxyConfigurations = [

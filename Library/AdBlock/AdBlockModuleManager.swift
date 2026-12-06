@@ -212,9 +212,16 @@ public enum AdBlockModuleManager {
     public nonisolated static func buildRuntimeBundle() async -> ModuleRuntimeBundle {
         let adblockEnabled = await SharedPreferences.adblockEnabled.get()
         let mitmEnabled = await SharedPreferences.mitmEnabled.get()
+        let loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
+        let loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
 
         guard adblockEnabled else {
-            return ModuleRuntimeBundle(adblockEnabled: false, mitmEnabled: false)
+            return ModuleRuntimeBundle(
+                adblockEnabled: false,
+                mitmEnabled: false,
+                loadBalanceEnabled: loadBalanceEnabled,
+                loadBalanceStrategy: loadBalanceStrategy
+            )
         }
 
         let enabledModules: [AdBlockModule]
@@ -222,14 +229,29 @@ public enum AdBlockModuleManager {
             enabledModules = try await listEnabled()
         } catch {
             logger.error("load enabled modules failed: \(error.localizedDescription, privacy: .public)")
-            return ModuleRuntimeBundle(adblockEnabled: false, mitmEnabled: false)
+            return ModuleRuntimeBundle(
+                adblockEnabled: false,
+                mitmEnabled: false,
+                loadBalanceEnabled: loadBalanceEnabled,
+                loadBalanceStrategy: loadBalanceStrategy
+            )
         }
 
         guard !enabledModules.isEmpty else {
-            return ModuleRuntimeBundle(adblockEnabled: true, mitmEnabled: mitmEnabled)
+            return ModuleRuntimeBundle(
+                adblockEnabled: true,
+                mitmEnabled: mitmEnabled,
+                loadBalanceEnabled: loadBalanceEnabled,
+                loadBalanceStrategy: loadBalanceStrategy
+            )
         }
 
-        var bundle = ModuleRuntimeBundle(adblockEnabled: true, mitmEnabled: mitmEnabled)
+        var bundle = ModuleRuntimeBundle(
+            adblockEnabled: true,
+            mitmEnabled: mitmEnabled,
+            loadBalanceEnabled: loadBalanceEnabled,
+            loadBalanceStrategy: loadBalanceStrategy
+        )
         var seenRuleSet = Set<AdBlockRuleEntry>()
         var seenHostSet = Set<AdBlockHostEntry>()
         var seenMITMHost = Set<String>()

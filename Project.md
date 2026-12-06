@@ -32,7 +32,7 @@ sing-box-for-apple/
 │   ├── Database/                      # GRDB SQLite 持久化层
 │   │   ├── Database.swift             # settings.db 初始化与迁移（profiles / preferences / remote_servers / adblock_modules）
 │   │   ├── Profile*.swift             # sing-box 配置文件模型、读写、更新与分享
-│   │   ├── SharedPreferences*.swift   # 全局键值偏好（含 adblockEnabled / mitmEnabled 开关）
+│   │   ├── SharedPreferences*.swift   # 全局键值偏好（含 adblockEnabled / mitmEnabled / loadBalance 开关）
 │   │   └── RemoteServer*.swift        # 远端控制服务器模型与管理
 │   ├── Network/                       # NetworkExtension / Libbox 桥接层
 │   │   ├── ExtensionProfile.swift     # App 侧隧道生命周期管理与启动选项打包（含 ModuleRuntimeBundle 下发）

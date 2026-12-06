@@ -394,16 +394,17 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #if !os(tvOS)
             if bundle.hasActiveMITM {
                 do {
-                    let allocatedUpstream = try MITMProxyServer.allocateFreeLoopbackPort()
                     let server = try MITMProxyServer(
                         bundle: bundle,
-                        upstreamSocksPort: allocatedUpstream,
+                        upstreamSocksPort: 0,
                         workingPath: currentWorkingPath,
                         logHandler: { [weak self] message in
                             self?.writeMessage(message, level: .info)
                         }
                     )
                     let boundMITMPort = try server.start()
+                    let allocatedUpstream = try MITMProxyServer.allocateFreeLoopbackPort(excluding: boundMITMPort)
+                    server.setUpstreamSocksPort(allocatedUpstream)
                     stateLock.lock()
                     mitmProxyServer = server
                     stateLock.unlock()

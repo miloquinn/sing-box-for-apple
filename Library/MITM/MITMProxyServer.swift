@@ -41,15 +41,96 @@
         }
     }
 
+    private final class UpstreamPortBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var port: Int
+
+        init(_ port: Int) {
+            self.port = port
+        }
+
+        func get() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return port
+        }
+
+        func set(_ newPort: Int) {
+            lock.lock()
+            port = newPort
+            lock.unlock()
+        }
+    }
+
+    private final class SSLContextCache: @unchecked Sendable {
+        private struct Entry {
+            let context: NIOSSLContext
+            let expiresAt: Date
+        }
+
+        private let lock = NSLock()
+        private let maxEntries: Int
+        private var entries: [String: Entry] = [:]
+        private var lruOrder: [String] = []
+
+        init(maxEntries: Int = 128) {
+            self.maxEntries = max(16, maxEntries)
+        }
+
+        func context(for host: String, using ca: DynamicCertificateAuthority) throws -> NIOSSLContext {
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let now = Date()
+
+            lock.lock()
+            if let existing = entries[key], existing.expiresAt > now.addingTimeInterval(3600) {
+                if let idx = lruOrder.firstIndex(of: key) {
+                    lruOrder.remove(at: idx)
+                    lruOrder.append(key)
+                }
+                lock.unlock()
+                return existing.context
+            }
+            lock.unlock()
+
+            let leaf = try ca.identity(for: key)
+            let leafCert = try NIOSSLCertificate(bytes: leaf.leafCertDER, format: .der)
+            let caCert = try NIOSSLCertificate(bytes: leaf.caCertDER, format: .der)
+            let leafKey = try NIOSSLPrivateKey(bytes: leaf.leafPrivateKeyPKCS8DER, format: .der)
+
+            var tlsConfig = TLSConfiguration.makeServerConfiguration(
+                certificateChain: [.certificate(leafCert), .certificate(caCert)],
+                privateKey: .privateKey(leafKey)
+            )
+            // Force HTTP/1.1 ALPN so HTTP/1.1 rewrite/script pipeline handles all modern Apple apps cleanly.
+            tlsConfig.applicationProtocols = ["http/1.1"]
+
+            let sslContext = try NIOSSLContext(configuration: tlsConfig)
+            let expiresAt = now.addingTimeInterval(360 * 86400)
+
+            lock.lock()
+            entries[key] = Entry(context: sslContext, expiresAt: expiresAt)
+            lruOrder.removeAll { $0 == key }
+            lruOrder.append(key)
+            while lruOrder.count > maxEntries {
+                let evicted = lruOrder.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+            lock.unlock()
+
+            return sslContext
+        }
+    }
+
     public final class MITMProxyServer: @unchecked Sendable {
         private let eventLoopGroup: MultiThreadedEventLoopGroup
         private let scriptDispatchQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.script-worker", qos: .userInitiated, attributes: .concurrent)
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
+        private let sslContextCache = SSLContextCache(maxEntries: 128)
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let stats = MITMStatsCounter()
-        private let upstreamSocksPort: Int
+        private let upstreamPortBox: UpstreamPortBox
         private let logHandler: ((String) -> Void)?
 
         public private(set) var listenPort: Int = 0
@@ -58,9 +139,13 @@
             stats.snapshot()
         }
 
+        public func setUpstreamSocksPort(_ port: Int) {
+            upstreamPortBox.set(port)
+        }
+
         public init(
             bundle: ModuleRuntimeBundle,
-            upstreamSocksPort: Int,
+            upstreamSocksPort: Int = 0,
             workingPath: String? = nil,
             logHandler: ((String) -> Void)? = nil
         ) throws {
@@ -69,14 +154,18 @@
                     NSLocalizedDescriptionKey: "Missing MITM Root CA credentials",
                 ])
             }
+            let portBox = UpstreamPortBox(upstreamSocksPort)
+            upstreamPortBox = portBox
             ca = try DynamicCertificateAuthority(credentials: credentials)
             rewriteEngine = RewriteEngine(bundle: bundle)
             scriptRuntime = ScriptRuntime(
                 workingPath: workingPath,
-                upstreamProxyPort: upstreamSocksPort,
+                upstreamProxyPortProvider: {
+                    let port = portBox.get()
+                    return port > 0 ? port : nil
+                },
                 logHandler: logHandler
             )
-            self.upstreamSocksPort = upstreamSocksPort
             self.logHandler = logHandler
             // Single event-loop thread keeps memory footprint tiny inside iOS NEPacketTunnelProvider.
             eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -84,11 +173,12 @@
 
         public func start() throws -> Int {
             let ca = self.ca
+            let sslContextCache = self.sslContextCache
             let rewriteEngine = self.rewriteEngine
             let scriptRuntime = self.scriptRuntime
             let scriptDispatchQueue = self.scriptDispatchQueue
             let stats = self.stats
-            let upstreamSocksPort = self.upstreamSocksPort
+            let upstreamPortBox = self.upstreamPortBox
             let logHandler = self.logHandler
 
             let bootstrap = ServerBootstrap(group: eventLoopGroup)
@@ -98,11 +188,12 @@
                     channel.pipeline.addHandler(
                         MITMConnectHandshakeHandler(
                             ca: ca,
+                            sslContextCache: sslContextCache,
                             rewriteEngine: rewriteEngine,
                             scriptRuntime: scriptRuntime,
                             scriptDispatchQueue: scriptDispatchQueue,
                             stats: stats,
-                            upstreamSocksPort: upstreamSocksPort,
+                            upstreamPortBox: upstreamPortBox,
                             logHandler: logHandler
                         )
                     )
@@ -132,7 +223,19 @@
         }
 
         /// Reserves and releases an ephemeral loopback TCP port so sing-box's internal SOCKS5 inbound never collides.
-        public static func allocateFreeLoopbackPort() throws -> Int {
+        public static func allocateFreeLoopbackPort(excluding excludedPort: Int = 0) throws -> Int {
+            for _ in 0 ..< 16 {
+                let candidate = try bindAndReleaseEphemeralLoopbackPort()
+                if candidate != excludedPort {
+                    return candidate
+                }
+            }
+            throw NSError(domain: "MITMProxyServer", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Unable to allocate a distinct loopback port",
+            ])
+        }
+
+        private static func bindAndReleaseEphemeralLoopbackPort() throws -> Int {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else {
                 throw NSError(domain: "MITMProxyServer", code: Int(errno), userInfo: [
@@ -192,11 +295,12 @@
         }
 
         private let ca: DynamicCertificateAuthority
+        private let sslContextCache: SSLContextCache
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let scriptDispatchQueue: DispatchQueue
         private let stats: MITMStatsCounter
-        private let upstreamSocksPort: Int
+        private let upstreamPortBox: UpstreamPortBox
         private let logHandler: ((String) -> Void)?
 
         private var state: State = .awaitingConnect
@@ -204,19 +308,21 @@
 
         init(
             ca: DynamicCertificateAuthority,
+            sslContextCache: SSLContextCache,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
             scriptDispatchQueue: DispatchQueue,
             stats: MITMStatsCounter,
-            upstreamSocksPort: Int,
+            upstreamPortBox: UpstreamPortBox,
             logHandler: ((String) -> Void)?
         ) {
             self.ca = ca
+            self.sslContextCache = sslContextCache
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
             self.scriptDispatchQueue = scriptDispatchQueue
             self.stats = stats
-            self.upstreamSocksPort = upstreamSocksPort
+            self.upstreamPortBox = upstreamPortBox
             self.logHandler = logHandler
         }
 
@@ -304,19 +410,7 @@
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
                 do {
-                    let leaf = try ca.identity(for: host)
-                    let leafCert = try NIOSSLCertificate(bytes: leaf.leafCertDER, format: .der)
-                    let caCert = try NIOSSLCertificate(bytes: leaf.caCertDER, format: .der)
-                    let leafKey = try NIOSSLPrivateKey(bytes: leaf.leafPrivateKeyPKCS8DER, format: .der)
-
-                    var tlsConfig = TLSConfiguration.makeServerConfiguration(
-                        certificateChain: [.certificate(leafCert), .certificate(caCert)],
-                        privateKey: .privateKey(leafKey)
-                    )
-                    // Force HTTP/1.1 ALPN so HTTP/1.1 rewrite/script pipeline handles all modern Apple apps cleanly.
-                    tlsConfig.applicationProtocols = ["http/1.1"]
-
-                    let sslContext = try NIOSSLContext(configuration: tlsConfig)
+                    let sslContext = try sslContextCache.context(for: host, using: ca)
                     let sslHandler = NIOSSLServerHandler(context: sslContext)
 
                     let exchangeHandler = MITMHTTPExchangeHandler(
@@ -327,7 +421,7 @@
                         scriptRuntime: scriptRuntime,
                         scriptDispatchQueue: scriptDispatchQueue,
                         stats: stats,
-                        upstreamSocksPort: upstreamSocksPort,
+                        upstreamPortBox: upstreamPortBox,
                         logHandler: logHandler
                     )
 
@@ -355,7 +449,7 @@
                     scriptRuntime: scriptRuntime,
                     scriptDispatchQueue: scriptDispatchQueue,
                     stats: stats,
-                    upstreamSocksPort: upstreamSocksPort,
+                    upstreamPortBox: upstreamPortBox,
                     logHandler: logHandler
                 )
                 do {
@@ -376,7 +470,7 @@
             let rawTunnel = RawSOCKSTunnelHandler(
                 targetHost: host,
                 targetPort: port,
-                upstreamSocksPort: upstreamSocksPort,
+                upstreamPortBox: upstreamPortBox,
                 initialData: firstChunk
             )
             do {
@@ -408,7 +502,7 @@
         private let scriptRuntime: ScriptRuntime
         private let scriptDispatchQueue: DispatchQueue
         private let stats: MITMStatsCounter
-        private let upstreamSocksPort: Int
+        private let upstreamPortBox: UpstreamPortBox
         private let logHandler: ((String) -> Void)?
 
         private var currentHead: HTTPRequestHead?
@@ -425,7 +519,7 @@
             scriptRuntime: ScriptRuntime,
             scriptDispatchQueue: DispatchQueue,
             stats: MITMStatsCounter,
-            upstreamSocksPort: Int,
+            upstreamPortBox: UpstreamPortBox,
             logHandler: ((String) -> Void)?
         ) {
             self.targetHost = targetHost
@@ -435,7 +529,7 @@
             self.scriptRuntime = scriptRuntime
             self.scriptDispatchQueue = scriptDispatchQueue
             self.stats = stats
-            self.upstreamSocksPort = upstreamSocksPort
+            self.upstreamPortBox = upstreamPortBox
             self.logHandler = logHandler
         }
 
@@ -647,7 +741,20 @@
                     )
                 }
 
-            bootstrap.connect(host: "127.0.0.1", port: upstreamSocksPort).whenFailure { _ in
+            let upstreamPort = upstreamPortBox.get()
+            guard upstreamPort > 0 else {
+                let errResp = MITMHTTPResponse(statusCode: 502, headers: [
+                    MITMHTTPHeader(name: "Content-Length", value: "0"),
+                ])
+                if clientChannel.isActive {
+                    context.eventLoop.execute {
+                        self.writeResponse(errResp, to: context, keepAlive: false)
+                    }
+                }
+                return
+            }
+
+            bootstrap.connect(host: "127.0.0.1", port: upstreamPort).whenFailure { _ in
                 let errResp = MITMHTTPResponse(statusCode: 502, headers: [
                     MITMHTTPHeader(name: "Content-Length", value: "0"),
                 ])
@@ -1034,14 +1141,14 @@
 
         private let targetHost: String
         private let targetPort: Int
-        private let upstreamSocksPort: Int
+        private let upstreamPortBox: UpstreamPortBox
         private var pendingChunks: [ByteBuffer]
         private var upstreamChannel: Channel?
 
-        init(targetHost: String, targetPort: Int, upstreamSocksPort: Int, initialData: ByteBuffer) {
+        init(targetHost: String, targetPort: Int, upstreamPortBox: UpstreamPortBox, initialData: ByteBuffer) {
             self.targetHost = targetHost
             self.targetPort = targetPort
-            self.upstreamSocksPort = upstreamSocksPort
+            self.upstreamPortBox = upstreamPortBox
             pendingChunks = [initialData]
         }
 
@@ -1082,7 +1189,13 @@
                     )
                 }
 
-            bootstrap.connect(host: "127.0.0.1", port: upstreamSocksPort).whenFailure { _ in
+            let upstreamPort = upstreamPortBox.get()
+            guard upstreamPort > 0 else {
+                clientChannel.close(promise: nil)
+                return
+            }
+
+            bootstrap.connect(host: "127.0.0.1", port: upstreamPort).whenFailure { _ in
                 clientChannel.close(promise: nil)
             }
         }

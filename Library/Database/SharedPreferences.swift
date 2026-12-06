@@ -170,4 +170,6 @@ public enum SharedPreferences {
 
     public static let adblockEnabled = Preference<Bool>("adblock_enabled", defaultValue: true)
     public static let mitmEnabled = Preference<Bool>("adblock_mitm_enabled", defaultValue: false)
+    public static let loadBalanceEnabled = Preference<Bool>("adblock_load_balance_enabled", defaultValue: false)
+    public static let loadBalanceStrategy = Preference<String>("adblock_load_balance_strategy", defaultValue: "consistent-hashing")
 }

@@ -41,9 +41,27 @@
 
         public static func saveCredentials(_ credentials: MITMCACredentials) throws {
             try FileManager.default.createDirectory(at: caDirectory, withIntermediateDirectories: true)
+            var dirURL = caDirectory
+            var dirValues = URLResourceValues()
+            dirValues.isExcludedFromBackup = true
+            try? dirURL.setResourceValues(dirValues)
+
             let data = try JSONEncoder().encode(credentials)
             try data.write(to: credentialsURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credentialsURL.path)
+
+            var fileURL = credentialsURL
+            var fileValues = URLResourceValues()
+            fileValues.isExcludedFromBackup = true
+            try? fileURL.setResourceValues(fileValues)
+
+            #if os(iOS)
+                try? FileManager.default.setAttributes([
+                    .posixPermissions: 0o600,
+                    .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                ], ofItemAtPath: credentialsURL.path)
+            #else
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credentialsURL.path)
+            #endif
         }
 
         public static func deleteCredentials() throws {

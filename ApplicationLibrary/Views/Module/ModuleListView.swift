@@ -10,6 +10,8 @@ public struct ModuleListView: View {
     @State private var isUpdatingAll = false
     @State private var adblockEnabled = true
     @State private var mitmEnabled = false
+    @State private var loadBalanceEnabled = false
+    @State private var loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing
     #if !os(tvOS)
         @State private var caTrustStatus: MITMCATrustStatus = .notGenerated
     #endif
@@ -166,6 +168,32 @@ public struct ModuleListView: View {
                     }
                 }
             #endif
+
+            Toggle(isOn: $loadBalanceEnabled) {
+                Label("Load Balance", systemImage: "arrow.triangle.branch")
+            }
+            .onChangeCompat(of: loadBalanceEnabled) { newValue in
+                Task {
+                    await SharedPreferences.loadBalanceEnabled.set(newValue)
+                    await reloadServiceIfConnected()
+                    await refreshStatusOnly()
+                }
+            }
+
+            if loadBalanceEnabled {
+                FormPicker(
+                    String(localized: "Strategy"),
+                    options: AdBlockLoadBalanceStrategy.allCases.map { FormPickerOption($0, $0.displayName) },
+                    selection: $loadBalanceStrategy
+                )
+                .onChangeCompat(of: loadBalanceStrategy) { newValue in
+                    Task {
+                        await SharedPreferences.loadBalanceStrategy.set(newValue.rawValue)
+                        await reloadServiceIfConnected()
+                        await refreshStatusOnly()
+                    }
+                }
+            }
         }
     }
 
@@ -365,6 +393,8 @@ public struct ModuleListView: View {
     private func reloadData() async {
         adblockEnabled = await SharedPreferences.adblockEnabled.get()
         mitmEnabled = await SharedPreferences.mitmEnabled.get()
+        loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
+        loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
         do {
             modules = try await AdBlockModuleManager.list()
         } catch {

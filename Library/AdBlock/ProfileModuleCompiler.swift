@@ -33,7 +33,8 @@ public enum ProfileModuleCompiler {
         }
 
         let enableMITMRouting = bundle.hasActiveMITM && mitmListenPort != nil && mitmUpstreamPort != nil
-        guard bundle.hasL1Content || enableMITMRouting else {
+        let enableLoadBalance = bundle.loadBalanceEnabled
+        guard bundle.hasL1Content || enableMITMRouting || enableLoadBalance else {
             return CompilationResult(configContent: rawConfig, didModify: false, appliedL1Rules: 0, appliedMITMRouting: false)
         }
 
@@ -50,110 +51,137 @@ public enum ProfileModuleCompiler {
             ])
         }
 
-        let directOutboundTag = findDirectOutboundTag(in: root)
-        var route = (root["route"] as? [String: Any]) ?? [:]
-        var existingRouteRules = (route["rules"] as? [[String: Any]]) ?? []
-
-        // Preserve any leading DNS hijack / sniff rules at the very front so DNS resolution is never disturbed.
-        var leadingPrefixRules: [[String: Any]] = []
-        var hasEarlySniff = false
-        while let first = existingRouteRules.first, isLeadingBootstrapRule(first) {
-            if (first["action"] as? String) == "sniff" {
-                hasEarlySniff = true
-            }
-            leadingPrefixRules.append(existingRouteRules.removeFirst())
-        }
-
-        var injectedRouteRules: [[String: Any]] = []
-        if !hasEarlySniff {
-            injectedRouteRules.append(["action": "sniff"])
-        }
-
-        // 1. L1 Module Rules (Direct exceptions + Reject + Reject-Drop)
-        let l1RouteRules = buildL1RouteRules(from: bundle.rules, directOutboundTag: directOutboundTag)
-        injectedRouteRules.append(contentsOf: l1RouteRules)
-
-        // 2. L1 DNS Rules ([Host] entries + exact/suffix domain rejects for fast DNS-level blocking)
-        if !bundle.hosts.isEmpty || !bundle.rules.isEmpty {
-            var dns = (root["dns"] as? [String: Any]) ?? [:]
-            var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
-            let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts)
-            if !l1DNSRules.isEmpty {
-                existingDNSRules.insert(contentsOf: l1DNSRules, at: 0)
-                dns["rules"] = existingDNSRules
-                root["dns"] = dns
-            }
-        }
-
-        // 3. L2 MITM Routing (Loop-Proof + QUIC fallback for MITM hostnames only)
+        var didModify = false
+        var appliedL1Count = 0
         var appliedMITM = false
-        if enableMITMRouting, let mitmPort = mitmListenPort, let upstreamPort = mitmUpstreamPort {
-            let (hostMatchRule, excludedRule, targetPorts) = buildMITMHostMatchers(
-                hostnames: bundle.mitmHostnames,
-                excludedHostnames: bundle.mitmExcludedHostnames
-            )
 
-            if !hostMatchRule.isEmpty {
-                // Inject internal upstream SOCKS5 inbound (used by MITM engine to send traffic back through user's original route rules)
-                var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
-                inbounds.removeAll { ($0["tag"] as? String) == mitmUpstreamInboundTag }
-                inbounds.append([
-                    "type": "socks",
-                    "tag": mitmUpstreamInboundTag,
-                    "listen": "127.0.0.1",
-                    "listen_port": upstreamPort,
-                ])
-                root["inbounds"] = inbounds
+        if bundle.hasL1Content || enableMITMRouting {
+            didModify = true
+            appliedL1Count = bundle.rules.count + bundle.hosts.count
+            let directOutboundTag = findDirectOutboundTag(in: root)
+            var route = (root["route"] as? [String: Any]) ?? [:]
+            var existingRouteRules = (route["rules"] as? [[String: Any]]) ?? []
 
-                // Inject internal HTTP CONNECT outbound pointing to our in-process MITM proxy
-                var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
-                outbounds.removeAll { ($0["tag"] as? String) == mitmOutboundTag }
-                outbounds.append([
-                    "type": "http",
-                    "tag": mitmOutboundTag,
-                    "server": "127.0.0.1",
-                    "server_port": mitmPort,
-                ])
+            // Preserve any leading DNS hijack / sniff rules at the very front so DNS resolution is never disturbed.
+            var leadingPrefixRules: [[String: Any]] = []
+            var hasEarlySniff = false
+            while let first = existingRouteRules.first, isLeadingBootstrapRule(first) {
+                if (first["action"] as? String) == "sniff" {
+                    hasEarlySniff = true
+                }
+                leadingPrefixRules.append(existingRouteRules.removeFirst())
+            }
+
+            var injectedRouteRules: [[String: Any]] = []
+            if !hasEarlySniff {
+                injectedRouteRules.append(["action": "sniff"])
+            }
+
+            // 1. L1 Module Rules (Direct exceptions + Reject + Reject-Drop)
+            let l1RouteRules = buildL1RouteRules(from: bundle.rules, directOutboundTag: directOutboundTag)
+            injectedRouteRules.append(contentsOf: l1RouteRules)
+
+            // 2. L1 DNS Rules ([Host] entries + exact/suffix/regex domain rejects for fast DNS-level blocking)
+            if !bundle.hosts.isEmpty || !bundle.rules.isEmpty {
+                var dns = (root["dns"] as? [String: Any]) ?? [:]
+                var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
+                let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts, rules: bundle.rules)
+                if !l1DNSRules.isEmpty {
+                    existingDNSRules.insert(contentsOf: l1DNSRules, at: 0)
+                    dns["rules"] = existingDNSRules
+                    root["dns"] = dns
+                }
+            }
+
+            // 3. L2 MITM Routing (Loop-Proof + QUIC fallback for MITM hostnames only)
+            if enableMITMRouting, let mitmPort = mitmListenPort, let upstreamPort = mitmUpstreamPort {
+                let (hostMatchRule, excludedRule, targetPorts) = buildMITMHostMatchers(
+                    hostnames: bundle.mitmHostnames,
+                    excludedHostnames: bundle.mitmExcludedHostnames
+                )
+
+                if !hostMatchRule.isEmpty {
+                    // Inject internal upstream SOCKS5 inbound (used by MITM engine to send traffic back through user's original route rules)
+                    var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
+                    inbounds.removeAll { ($0["tag"] as? String) == mitmUpstreamInboundTag }
+                    inbounds.append([
+                        "type": "socks",
+                        "tag": mitmUpstreamInboundTag,
+                        "listen": "127.0.0.1",
+                        "listen_port": upstreamPort,
+                    ])
+                    root["inbounds"] = inbounds
+
+                    // Inject internal HTTP CONNECT outbound pointing to our in-process MITM proxy
+                    var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
+                    outbounds.removeAll { ($0["tag"] as? String) == mitmOutboundTag }
+                    outbounds.append([
+                        "type": "http",
+                        "tag": mitmOutboundTag,
+                        "server": "127.0.0.1",
+                        "server_port": mitmPort,
+                    ])
+                    root["outbounds"] = outbounds
+
+                    // 3a. Reject UDP/443 QUIC ONLY for MITM hostnames so apps fall back cleanly to TCP/443 HTTPS.
+                    var quicSubRules: [[String: Any]] = [
+                        ["inbound": [mitmUpstreamInboundTag], "invert": true],
+                        ["network": "udp", "port": [443]],
+                        hostMatchRule,
+                    ]
+                    if let excludedRule {
+                        quicSubRules.append(excludedRule)
+                    }
+                    injectedRouteRules.append([
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": quicSubRules,
+                        "action": "reject",
+                    ])
+
+                    // 3b. Redirect TCP traffic for MITM hostnames on target ports to `__sba_mitm_out` (excluding our own upstream inbound!).
+                    var tcpSubRules: [[String: Any]] = [
+                        ["inbound": [mitmUpstreamInboundTag], "invert": true],
+                        ["network": "tcp", "port": Array(targetPorts).sorted()],
+                        hostMatchRule,
+                    ]
+                    if let excludedRule {
+                        tcpSubRules.append(excludedRule)
+                    }
+                    injectedRouteRules.append([
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": tcpSubRules,
+                        "outbound": mitmOutboundTag,
+                    ])
+
+                    appliedMITM = true
+                }
+            }
+
+            route["rules"] = leadingPrefixRules + injectedRouteRules + existingRouteRules
+            root["route"] = route
+        }
+
+        // 4. Optional FlClash-style Load Balance transformation (urltest -> loadbalance)
+        if enableLoadBalance, var outbounds = root["outbounds"] as? [[String: Any]] {
+            var convertedCount = 0
+            for idx in outbounds.indices {
+                if (outbounds[idx]["type"] as? String) == "urltest" {
+                    outbounds[idx]["type"] = "loadbalance"
+                    outbounds[idx]["strategy"] = bundle.loadBalanceStrategy.rawValue
+                    convertedCount += 1
+                }
+            }
+            if convertedCount > 0 {
                 root["outbounds"] = outbounds
-
-                // 3a. Reject UDP/443 QUIC ONLY for MITM hostnames so apps fall back cleanly to TCP/443 HTTPS.
-                var quicSubRules: [[String: Any]] = [
-                    ["inbound": [mitmUpstreamInboundTag], "invert": true],
-                    ["network": "udp", "port": [443]],
-                    hostMatchRule,
-                ]
-                if let excludedRule {
-                    quicSubRules.append(excludedRule)
-                }
-                injectedRouteRules.append([
-                    "type": "logical",
-                    "mode": "and",
-                    "rules": quicSubRules,
-                    "action": "reject",
-                ])
-
-                // 3b. Redirect TCP traffic for MITM hostnames on target ports to `__sba_mitm_out` (excluding our own upstream inbound!).
-                var tcpSubRules: [[String: Any]] = [
-                    ["inbound": [mitmUpstreamInboundTag], "invert": true],
-                    ["network": "tcp", "port": Array(targetPorts).sorted()],
-                    hostMatchRule,
-                ]
-                if let excludedRule {
-                    tcpSubRules.append(excludedRule)
-                }
-                injectedRouteRules.append([
-                    "type": "logical",
-                    "mode": "and",
-                    "rules": tcpSubRules,
-                    "outbound": mitmOutboundTag,
-                ])
-
-                appliedMITM = true
+                didModify = true
             }
         }
 
-        route["rules"] = leadingPrefixRules + injectedRouteRules + existingRouteRules
-        root["route"] = route
+        guard didModify else {
+            return CompilationResult(configContent: rawConfig, didModify: false, appliedL1Rules: 0, appliedMITMRouting: false)
+        }
 
         let outputData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
         guard let outputString = String(data: outputData, encoding: .utf8) else {
@@ -165,7 +193,7 @@ public enum ProfileModuleCompiler {
         return CompilationResult(
             configContent: outputString,
             didModify: true,
-            appliedL1Rules: bundle.rules.count + bundle.hosts.count,
+            appliedL1Rules: appliedL1Count,
             appliedMITMRouting: appliedMITM
         )
     }
@@ -337,11 +365,70 @@ public enum ProfileModuleCompiler {
         return rule.isEmpty ? nil : rule
     }
 
-    private static func buildL1DNSRules(hosts: [AdBlockHostEntry]) -> [[String: Any]] {
+    private static func buildL1DNSRules(hosts: [AdBlockHostEntry], rules: [AdBlockRuleEntry]) -> [[String: Any]] {
+        var directDomains = Set<String>()
+        var directSuffixes = Set<String>()
+        for entry in rules where entry.action == .direct && entry.protocolFilter == nil && entry.portFilter == nil {
+            switch entry.kind {
+            case .domain:
+                directDomains.insert(entry.value.lowercased())
+            case .domainSuffix:
+                directSuffixes.insert(entry.value.lowercased())
+            case .domainKeyword, .domainRegex, .ipCIDR, .ipCIDR6:
+                break
+            }
+        }
+
+        func isExcludedByDirect(_ domain: String, isSuffix: Bool = false) -> Bool {
+            let lower = domain.lowercased()
+            if directDomains.contains(lower) || directSuffixes.contains(lower) {
+                return true
+            }
+            if !isSuffix {
+                for suffix in directSuffixes where lower == suffix || lower.hasSuffix(".\(suffix)") {
+                    return true
+                }
+            }
+            return false
+        }
+
         var nxDomains: [String] = []
         var nxSuffixes: [String] = []
         var nxRegexes: [String] = []
+        var seenDomains = Set<String>()
+        var seenSuffixes = Set<String>()
+        var seenRegexes = Set<String>()
         var staticRules: [[String: Any]] = []
+
+        func addNXDomain(_ value: String) {
+            let lower = value.lowercased()
+            guard !lower.isEmpty, !isExcludedByDirect(lower), seenDomains.insert(lower).inserted else { return }
+            nxDomains.append(lower)
+        }
+
+        func addNXSuffix(_ value: String) {
+            let lower = value.lowercased()
+            guard !lower.isEmpty, !isExcludedByDirect(lower, isSuffix: true), seenSuffixes.insert(lower).inserted else { return }
+            nxSuffixes.append(lower)
+        }
+
+        func addNXRegex(_ value: String) {
+            guard !value.isEmpty, seenRegexes.insert(value).inserted else { return }
+            nxRegexes.append(value)
+        }
+
+        for entry in rules where (entry.action == .reject || entry.action == .rejectDrop) && entry.protocolFilter == nil && entry.portFilter == nil {
+            switch entry.kind {
+            case .domain:
+                addNXDomain(entry.value)
+            case .domainSuffix:
+                addNXSuffix(entry.value)
+            case .domainRegex:
+                addNXRegex(entry.value)
+            case .domainKeyword, .ipCIDR, .ipCIDR6:
+                break
+            }
+        }
 
         for host in hosts {
             let pattern = host.pattern.lowercased()
@@ -349,7 +436,13 @@ public enum ProfileModuleCompiler {
             let isBlock = (val == "0.0.0.0" || val == "::" || val == "::0" || val == "127.0.0.1")
 
             if isBlock {
-                classifyDomainPattern(pattern, exact: &nxDomains, suffix: &nxSuffixes, regex: &nxRegexes)
+                var exact: [String] = []
+                var suffix: [String] = []
+                var regex: [String] = []
+                classifyDomainPattern(pattern, exact: &exact, suffix: &suffix, regex: &regex)
+                exact.forEach(addNXDomain)
+                suffix.forEach(addNXSuffix)
+                regex.forEach(addNXRegex)
             } else if !pattern.contains("*") && !pattern.contains("?") {
                 // Static A / AAAA record for exact domain
                 let recordType = val.contains(":") ? "AAAA" : "A"
@@ -364,15 +457,15 @@ public enum ProfileModuleCompiler {
             }
         }
 
-        var rules: [[String: Any]] = []
+        var dnsRules: [[String: Any]] = []
         if let nxRule = makeDomainRule(domains: nxDomains, suffixes: nxSuffixes, keywords: [], regexes: nxRegexes) {
             var r = nxRule
             r["action"] = "predefined"
             r["rcode"] = "NXDOMAIN"
-            rules.append(r)
+            dnsRules.append(r)
         }
-        rules.append(contentsOf: staticRules)
-        return rules
+        dnsRules.append(contentsOf: staticRules)
+        return dnsRules
     }
 
     private static func buildMITMHostMatchers(

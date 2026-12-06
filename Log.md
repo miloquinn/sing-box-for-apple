@@ -1,5 +1,18 @@
 # Change Log
 
+## 2026-12-06 — 同步官方 `1.15.0-alpha.16`、MITM/CA 安全加固、L1 DNS 拦截与负载均衡集成
+
+### 改动
+- **上游同步**：基于 `dev` 合入 `SagerNet/sing-box-for-apple` `upstream/dev`（`34d8911`，`1.15.0-alpha.16`），保留 `swift-nio` / `swift-nio-ssl` 依赖及 `Origo-B` 配置。
+- **MITM 与证书加固（`MITMProxyServer.swift`、`ScriptRuntime.swift`、`ExtensionProvider.swift`、`CertificateAuthority.swift`）**：
+  - 改为先启动 `MITMProxyServer` 拿到实际监听端口，再通过 `allocateFreeLoopbackPort(excluding:)` 分配不冲突的回源 SOCKS5 端口并动态注入（消除环回端口碰撞风险）。
+  - `MITMProxyServer` 新增容量 128 的 `SSLContextCache`（LRU），复用每个域名的 `NIOSSLContext`，降低 iOS NetworkExtension 高并发下的 CPU 与内存峰值。
+  - `CertificateAuthorityStore.saveCredentials` 对 `adblock/ca` 目录和 `ca_credentials.json` 标记 `isExcludedFromBackup = true`，iOS 端额外设置 `completeUntilFirstUserAuthentication` 文件保护，防止 Root CA 私钥随云备份泄漏。
+- **L1 DNS 广告拦截补全（`ProfileModuleCompiler.swift`）**：
+  - `buildL1DNSRules` 现同步将无协议/端口限定的纯域名 `reject` / `rejectDrop` 规则写入 `dns.rules`（`predefined` `NXDOMAIN`），并自动排除 `.direct` 例外域名。
+- **FlClash 风格负载均衡集成（`AdBlockModels.swift`、`SharedPreferences.swift`、`AdBlockModuleManager.swift`、`ProfileModuleCompiler.swift`、`ModuleListView.swift`）**：
+  - 新增 `loadBalanceEnabled` 与 `loadBalanceStrategy`（`consistent-hashing` / `round-robin` / `sticky-sessions`），启用后编译器自动将配置中 `urltest` 出站组转换为 `loadbalance` 并注入所选策略（配合 `SB` 内核分支 `kral/feat/loadbalance-group` 的 `Libbox` 使用；未启用或旧内核时自动安全降级）。
+
 ## 2026-11-27 — 支持 Surge / Quantumult X 去广告模块与进程内 HTTPS MITM 引擎
 
 ### 背景与目标

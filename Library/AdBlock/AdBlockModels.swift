@@ -324,11 +324,30 @@ public struct MITMCACredentials: Codable, Equatable, Sendable {
     }
 }
 
+public enum AdBlockLoadBalanceStrategy: String, Codable, CaseIterable, Sendable {
+    case consistentHashing = "consistent-hashing"
+    case roundRobin = "round-robin"
+    case stickySessions = "sticky-sessions"
+
+    public var displayName: String {
+        switch self {
+        case .consistentHashing:
+            return String(localized: "Consistent Hashing")
+        case .roundRobin:
+            return String(localized: "Round Robin")
+        case .stickySessions:
+            return String(localized: "Sticky Sessions")
+        }
+    }
+}
+
 public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public static let startOptionsKey = "adblockRuntimeBundle"
 
     public var adblockEnabled: Bool
     public var mitmEnabled: Bool
+    public var loadBalanceEnabled: Bool
+    public var loadBalanceStrategy: AdBlockLoadBalanceStrategy
     public var rules: [AdBlockRuleEntry]
     public var hosts: [AdBlockHostEntry]
     public var urlRewrites: [AdBlockURLRewriteRule]
@@ -345,6 +364,8 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public init(
         adblockEnabled: Bool = false,
         mitmEnabled: Bool = false,
+        loadBalanceEnabled: Bool = false,
+        loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing,
         rules: [AdBlockRuleEntry] = [],
         hosts: [AdBlockHostEntry] = [],
         urlRewrites: [AdBlockURLRewriteRule] = [],
@@ -359,6 +380,8 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     ) {
         self.adblockEnabled = adblockEnabled
         self.mitmEnabled = mitmEnabled
+        self.loadBalanceEnabled = loadBalanceEnabled
+        self.loadBalanceStrategy = loadBalanceStrategy
         self.rules = rules
         self.hosts = hosts
         self.urlRewrites = urlRewrites
@@ -372,6 +395,43 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         self.caCredentials = caCredentials
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case adblockEnabled
+        case mitmEnabled
+        case loadBalanceEnabled
+        case loadBalanceStrategy
+        case rules
+        case hosts
+        case urlRewrites
+        case headerRewrites
+        case bodyRewrites
+        case mapLocals
+        case scripts
+        case scriptSources
+        case mitmHostnames
+        case mitmExcludedHostnames
+        case caCredentials
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        adblockEnabled = try container.decodeIfPresent(Bool.self, forKey: .adblockEnabled) ?? false
+        mitmEnabled = try container.decodeIfPresent(Bool.self, forKey: .mitmEnabled) ?? false
+        loadBalanceEnabled = try container.decodeIfPresent(Bool.self, forKey: .loadBalanceEnabled) ?? false
+        loadBalanceStrategy = try container.decodeIfPresent(AdBlockLoadBalanceStrategy.self, forKey: .loadBalanceStrategy) ?? .consistentHashing
+        rules = try container.decodeIfPresent([AdBlockRuleEntry].self, forKey: .rules) ?? []
+        hosts = try container.decodeIfPresent([AdBlockHostEntry].self, forKey: .hosts) ?? []
+        urlRewrites = try container.decodeIfPresent([AdBlockURLRewriteRule].self, forKey: .urlRewrites) ?? []
+        headerRewrites = try container.decodeIfPresent([AdBlockHeaderRewriteRule].self, forKey: .headerRewrites) ?? []
+        bodyRewrites = try container.decodeIfPresent([AdBlockBodyRewriteRule].self, forKey: .bodyRewrites) ?? []
+        mapLocals = try container.decodeIfPresent([AdBlockMapLocalRule].self, forKey: .mapLocals) ?? []
+        scripts = try container.decodeIfPresent([AdBlockScriptRule].self, forKey: .scripts) ?? []
+        scriptSources = try container.decodeIfPresent([String: String].self, forKey: .scriptSources) ?? [:]
+        mitmHostnames = try container.decodeIfPresent([String].self, forKey: .mitmHostnames) ?? []
+        mitmExcludedHostnames = try container.decodeIfPresent([String].self, forKey: .mitmExcludedHostnames) ?? []
+        caCredentials = try container.decodeIfPresent(MITMCACredentials.self, forKey: .caCredentials)
+    }
+
     public var hasL1Content: Bool {
         adblockEnabled && (!rules.isEmpty || !hosts.isEmpty)
     }
@@ -382,7 +442,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     }
 
     public var isEffectivelyEmpty: Bool {
-        !hasL1Content && !hasActiveMITM
+        !hasL1Content && !hasActiveMITM && !loadBalanceEnabled
     }
 
     public func encodeData() throws -> Data {
