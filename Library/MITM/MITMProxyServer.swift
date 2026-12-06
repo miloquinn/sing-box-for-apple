@@ -165,6 +165,44 @@
         }
     }
 
+    /// Thread-safe temporary bypass list for hosts that fail TLS handshake (e.g. certificate pinning).
+    private final class TLSBypassCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let ttl: TimeInterval = 15 * 60
+        private let maxEntries = 128
+        private var failures: [String: Date] = [:]
+
+        func shouldBypass(_ host: String) -> Bool {
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return false }
+            let now = Date()
+            lock.lock()
+            defer { lock.unlock() }
+            guard let expiry = failures[key] else { return false }
+            if expiry > now {
+                return true
+            }
+            failures.removeValue(forKey: key)
+            return false
+        }
+
+        func recordFailure(for host: String) {
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return }
+            let now = Date()
+            lock.lock()
+            failures[key] = now.addingTimeInterval(ttl)
+            if failures.count > maxEntries {
+                let expiredKeys = failures.filter { $0.value <= now }.map(\.key)
+                for k in expiredKeys { failures.removeValue(forKey: k) }
+                if failures.count > maxEntries, let oldest = failures.min(by: { $0.value < $1.value })?.key {
+                    failures.removeValue(forKey: oldest)
+                }
+            }
+            lock.unlock()
+        }
+    }
+
     public final class MITMProxyServer: @unchecked Sendable {
         private let eventLoopGroup: MultiThreadedEventLoopGroup
         private let scriptDispatchQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.script-worker", qos: .userInitiated, attributes: .concurrent)
@@ -175,6 +213,7 @@
         #else
             private let sslContextCache = SSLContextCache(maxEntries: 128)
         #endif
+        private let tlsBypassCache = TLSBypassCache()
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -230,6 +269,7 @@
         public func start() throws -> Int {
             let ca = self.ca
             let sslContextCache = self.sslContextCache
+            let tlsBypassCache = self.tlsBypassCache
             let upstreamSSLContext = self.upstreamSSLContext
             let rewriteEngine = self.rewriteEngine
             let scriptRuntime = self.scriptRuntime
@@ -246,6 +286,7 @@
                         MITMConnectHandshakeHandler(
                             ca: ca,
                             sslContextCache: sslContextCache,
+                            tlsBypassCache: tlsBypassCache,
                             upstreamSSLContext: upstreamSSLContext,
                             rewriteEngine: rewriteEngine,
                             scriptRuntime: scriptRuntime,
@@ -354,6 +395,7 @@
 
         private let ca: DynamicCertificateAuthority
         private let sslContextCache: SSLContextCache
+        private let tlsBypassCache: TLSBypassCache
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -369,6 +411,7 @@
         init(
             ca: DynamicCertificateAuthority,
             sslContextCache: SSLContextCache,
+            tlsBypassCache: TLSBypassCache,
             upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
@@ -379,6 +422,7 @@
         ) {
             self.ca = ca
             self.sslContextCache = sslContextCache
+            self.tlsBypassCache = tlsBypassCache
             self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
@@ -499,15 +543,22 @@
 
             // sing-box dials __sba_mitm_out with the resolved IP in HTTP CONNECT; extract real domain from TLS SNI / HTTP Host.
             let effectiveHost: String
+            var isHTTP2Only = false
             if firstByte == 0x16 {
-                effectiveHost = extractTLSSNI(from: workingChunk) ?? host
+                let hello = extractTLSClientHelloInfo(from: workingChunk)
+                effectiveHost = hello.sni ?? host
+                isHTTP2Only = !hello.alpnProtocols.isEmpty && !hello.alpnProtocols.contains("http/1.1")
             } else if looksLikePlainHTTP(workingChunk) {
                 effectiveHost = extractHTTPHost(from: workingChunk) ?? host
             } else {
                 effectiveHost = host
             }
 
-            let shouldMITM = rewriteEngine.isMITMTarget(host: effectiveHost)
+            let targetMatched = rewriteEngine.isMITMTarget(host: effectiveHost)
+            if isHTTP2Only && targetMatched {
+                logHandler?("(mitm) bypassing HTTP/2-only (gRPC) host \(effectiveHost) via raw tunnel")
+            }
+            let shouldMITM = targetMatched && !isHTTP2Only && !tlsBypassCache.shouldBypass(effectiveHost)
 
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
@@ -519,6 +570,7 @@
                         targetHost: effectiveHost,
                         targetPort: port,
                         isTLS: true,
+                        tlsBypassCache: tlsBypassCache,
                         upstreamSSLContext: upstreamSSLContext,
                         rewriteEngine: rewriteEngine,
                         scriptRuntime: scriptRuntime,
@@ -548,6 +600,7 @@
                     targetHost: effectiveHost,
                     targetPort: port,
                     isTLS: false,
+                    tlsBypassCache: tlsBypassCache,
                     upstreamSSLContext: upstreamSSLContext,
                     rewriteEngine: rewriteEngine,
                     scriptRuntime: scriptRuntime,
@@ -585,30 +638,33 @@
             }
         }
 
-        private func extractTLSSNI(from buf: ByteBuffer) -> String? {
+        private func extractTLSClientHelloInfo(from buf: ByteBuffer) -> (sni: String?, alpnProtocols: [String]) {
             let count = min(buf.readableBytes, 16384)
             guard count >= 43, let bytes = buf.getBytes(at: buf.readerIndex, length: count) else {
-                return nil
+                return (nil, [])
             }
-            guard bytes[0] == 0x16, bytes[5] == 0x01 else { return nil }
+            guard bytes[0] == 0x16, bytes[5] == 0x01 else { return (nil, []) }
 
             var pos = 43
-            guard pos < count else { return nil }
+            guard pos < count else { return (nil, []) }
             let sessionIDLen = Int(bytes[pos])
             pos += 1 + sessionIDLen
 
-            guard pos + 2 <= count else { return nil }
+            guard pos + 2 <= count else { return (nil, []) }
             let cipherSuitesLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
             pos += 2 + cipherSuitesLen
 
-            guard pos + 1 <= count else { return nil }
+            guard pos + 1 <= count else { return (nil, []) }
             let compMethodsLen = Int(bytes[pos])
             pos += 1 + compMethodsLen
 
-            guard pos + 2 <= count else { return nil }
+            guard pos + 2 <= count else { return (nil, []) }
             let extsLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
             pos += 2
             let extsEnd = min(count, pos + extsLen)
+
+            var extractedSNI: String?
+            var alpnProtocols: [String] = []
 
             while pos + 4 <= extsEnd {
                 let extType = (UInt16(bytes[pos]) << 8) | UInt16(bytes[pos + 1])
@@ -616,7 +672,7 @@
                 pos += 4
                 guard pos + extLen <= extsEnd else { break }
 
-                if extType == 0x0000, extLen >= 2 {
+                if extType == 0x0000, extLen >= 2, extractedSNI == nil {
                     let listLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
                     var sPos = pos + 2
                     let sEnd = min(pos + extLen, sPos + listLen)
@@ -631,14 +687,32 @@
                                .lowercased(),
                            !sni.isEmpty
                         {
-                            return sni
+                            extractedSNI = sni
+                            break
                         }
                         sPos += nameLen
+                    }
+                } else if extType == 0x0010, extLen >= 2 {
+                    let listLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+                    var aPos = pos + 2
+                    let aEnd = min(pos + extLen, aPos + listLen)
+                    while aPos < aEnd {
+                        let protoLen = Int(bytes[aPos])
+                        aPos += 1
+                        guard protoLen > 0, aPos + protoLen <= aEnd else { break }
+                        if let proto = String(data: Data(bytes[aPos ..< aPos + protoLen]), encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased(),
+                            !proto.isEmpty
+                        {
+                            alpnProtocols.append(proto)
+                        }
+                        aPos += protoLen
                     }
                 }
                 pos += extLen
             }
-            return nil
+            return (extractedSNI, alpnProtocols)
         }
 
         private func extractHTTPHost(from buf: ByteBuffer) -> String? {
@@ -675,6 +749,7 @@
         private let targetHost: String
         private let targetPort: Int
         private let isTLS: Bool
+        private let tlsBypassCache: TLSBypassCache
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -683,16 +758,22 @@
         private let upstreamPortBox: UpstreamPortBox
         private let logHandler: ((String) -> Void)?
 
+        private var didReceiveAnyHTTPRequest = false
+        private var recordedTLSFailure = false
         private var currentHead: HTTPRequestHead?
         private var currentURL: String = ""
         private var requestBodyBuffer = Data()
         private var bufferingRequestBody = false
-        private var requestOverflowed = false
+        private var isStreamingRequest = false
+        private var streamingUpstreamChannel: Channel?
+        private var pendingStreamParts: [HTTPClientRequestPart] = []
+        private var upstreamConnectFailed = false
 
         init(
             targetHost: String,
             targetPort: Int,
             isTLS: Bool,
+            tlsBypassCache: TLSBypassCache,
             upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
@@ -704,6 +785,7 @@
             self.targetHost = targetHost
             self.targetPort = targetPort
             self.isTLS = isTLS
+            self.tlsBypassCache = tlsBypassCache
             self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
@@ -717,9 +799,14 @@
             let part = unwrapInboundIn(data)
             switch part {
             case let .head(head):
+                didReceiveAnyHTTPRequest = true
                 currentHead = head
                 requestBodyBuffer.removeAll(keepingCapacity: false)
-                requestOverflowed = false
+                bufferingRequestBody = false
+                isStreamingRequest = false
+                streamingUpstreamChannel = nil
+                pendingStreamParts.removeAll(keepingCapacity: false)
+                upstreamConnectFailed = false
 
                 let hostHeader = head.headers.first(name: "Host") ?? formatHostHeader(host: targetHost, port: targetPort, isTLS: isTLS)
                 let scheme = isTLS ? "https" : "http"
@@ -729,20 +816,43 @@
                 currentURL = uri
 
                 let contentLen = head.headers.first(name: "Content-Length").flatMap { Int($0) } ?? 0
-                bufferingRequestBody = contentLen <= rewriteEngine.bodyBufferLimit
+                if contentLen > rewriteEngine.bodyBufferLimit {
+                    startStreamingUpstreamRequest(context: context, head: head, url: uri)
+                } else {
+                    bufferingRequestBody = contentLen > 0 || rewriteEngine.needsRequestBuffering(for: uri)
+                        || head.headers.contains(name: "Transfer-Encoding")
+                }
 
             case var .body(buf):
-                guard bufferingRequestBody && !requestOverflowed else { return }
-                if let bytes = buf.readBytes(length: buf.readableBytes) {
-                    if requestBodyBuffer.count + bytes.count <= rewriteEngine.bodyBufferLimit {
-                        requestBodyBuffer.append(contentsOf: bytes)
-                    } else {
-                        requestOverflowed = true
-                        requestBodyBuffer.removeAll(keepingCapacity: false)
+                if isStreamingRequest {
+                    enqueueOrWriteStreamPart(.body(.byteBuffer(buf)))
+                    return
+                }
+                guard bufferingRequestBody else { return }
+                if requestBodyBuffer.count + buf.readableBytes > rewriteEngine.bodyBufferLimit {
+                    if let head = currentHead {
+                        startStreamingUpstreamRequest(context: context, head: head, url: currentURL)
+                        if !requestBodyBuffer.isEmpty {
+                            var spillBuf = context.channel.allocator.buffer(capacity: requestBodyBuffer.count)
+                            spillBuf.writeBytes(requestBodyBuffer)
+                            requestBodyBuffer.removeAll(keepingCapacity: false)
+                            enqueueOrWriteStreamPart(.body(.byteBuffer(spillBuf)))
+                        }
+                        enqueueOrWriteStreamPart(.body(.byteBuffer(buf)))
                     }
+                    return
+                }
+                if let bytes = buf.readBytes(length: buf.readableBytes) {
+                    requestBodyBuffer.append(contentsOf: bytes)
                 }
 
             case .end:
+                if isStreamingRequest {
+                    stats.recordInterceptedRequest()
+                    enqueueOrWriteStreamPart(.end(nil))
+                    currentHead = nil
+                    return
+                }
                 guard let head = currentHead else { return }
                 let capturedBody = requestBodyBuffer
                 requestBodyBuffer.removeAll(keepingCapacity: false)
@@ -760,13 +870,177 @@
                     body: capturedBody
                 )
 
-                let keepAlive = head.isKeepAlive
-                processRequest(context: context, request: request, keepAlive: keepAlive)
+                // Always close client HTTP/1.1 connection after response so keep-alive / EOF never desyncs.
+                processRequest(context: context, request: request, keepAlive: false)
             }
         }
 
         func errorCaught(context: ChannelHandlerContext, error _: Error) {
+            recordTLSHandshakeFailureIfNeeded()
+            pendingStreamParts.removeAll(keepingCapacity: false)
+            requestBodyBuffer.removeAll(keepingCapacity: false)
+            streamingUpstreamChannel?.close(promise: nil)
+            streamingUpstreamChannel = nil
             context.close(promise: nil)
+        }
+
+        func channelInactive(context _: ChannelHandlerContext) {
+            recordTLSHandshakeFailureIfNeeded()
+            pendingStreamParts.removeAll(keepingCapacity: false)
+            requestBodyBuffer.removeAll(keepingCapacity: false)
+        }
+
+        private func recordTLSHandshakeFailureIfNeeded() {
+            guard isTLS, !didReceiveAnyHTTPRequest, !recordedTLSFailure else { return }
+            recordedTLSFailure = true
+            tlsBypassCache.recordFailure(for: targetHost)
+            logHandler?("(mitm) TLS handshake failed for \(targetHost) before HTTP; auto-bypassing host for 15m")
+        }
+
+        private func enqueueOrWriteStreamPart(_ part: HTTPClientRequestPart) {
+            guard !upstreamConnectFailed else { return }
+            if let ch = streamingUpstreamChannel {
+                ch.write(part, promise: nil)
+                if case .end = part {
+                    ch.flush()
+                }
+            } else {
+                pendingStreamParts.append(part)
+            }
+        }
+
+        private func startStreamingUpstreamRequest(context: ChannelHandlerContext, head: HTTPRequestHead, url: String) {
+            isStreamingRequest = true
+            bufferingRequestBody = false
+
+            var nioHeaders = HTTPHeaders()
+            for h in head.headers {
+                if h.name.lowercased() == "proxy-connection" { continue }
+                nioHeaders.add(name: h.name, value: h.value)
+            }
+            if !nioHeaders.contains(name: "Host") {
+                nioHeaders.add(name: "Host", value: formatHostHeader(host: targetHost, port: targetPort, isTLS: isTLS))
+            }
+            nioHeaders.replaceOrAdd(name: "Connection", value: "close")
+
+            let outHead = HTTPRequestHead(
+                version: .http1_1,
+                method: head.method,
+                uri: head.uri,
+                headers: nioHeaders
+            )
+            pendingStreamParts.append(.head(outHead))
+
+            let dummyReq = MITMHTTPRequest(
+                method: head.method.rawValue,
+                url: url,
+                host: targetHost,
+                port: targetPort,
+                isTLS: isTLS,
+                path: head.uri,
+                headers: head.headers.map { MITMHTTPHeader(name: $0.name, value: $0.value) },
+                body: Data()
+            )
+            let needsResBuffering = rewriteEngine.needsResponseBuffering(for: url)
+            let needsBodyBuffer = needsResBuffering && (rewriteEngine.needsResponseBodyBuffering(for: url) || rewriteEngine.hasMatchingResponseScript(for: url))
+
+            let eventLoop = context.eventLoop
+            let clientChannel = context.channel
+            let rewriteEngine = self.rewriteEngine
+            let scriptRuntime = self.scriptRuntime
+
+            let upstreamPort = upstreamPortBox.get()
+            guard upstreamPort > 0 else {
+                upstreamConnectFailed = true
+                pendingStreamParts.removeAll(keepingCapacity: false)
+                let errResp = MITMHTTPResponse(statusCode: 502, headers: [
+                    MITMHTTPHeader(name: "Content-Length", value: "0"),
+                ])
+                if clientChannel.isActive {
+                    writeResponse(errResp, to: context, keepAlive: false)
+                }
+                return
+            }
+
+            let bootstrap = ClientBootstrap(group: eventLoop)
+                .connectTimeout(.seconds(15))
+                .channelInitializer { [weak self] upstreamChannel in
+                    upstreamChannel.pipeline.addHandler(
+                        SOCKS5ClientHandshakeHandler(
+                            targetHost: self?.targetHost ?? "",
+                            targetPort: self?.targetPort ?? 443,
+                            onConnected: { [weak self] in
+                                guard let self, clientChannel.isActive else {
+                                    upstreamChannel.close(promise: nil)
+                                    return
+                                }
+                                var handlers: [ChannelHandler] = []
+                                if self.isTLS {
+                                    do {
+                                        let sni = self.isIPAddress(self.targetHost) ? nil : self.targetHost
+                                        let sslHandler = try NIOSSLClientHandler(context: self.upstreamSSLContext, serverHostname: sni)
+                                        handlers.append(sslHandler)
+                                    } catch {
+                                        self.upstreamConnectFailed = true
+                                        self.pendingStreamParts.removeAll(keepingCapacity: false)
+                                        upstreamChannel.close(promise: nil)
+                                        clientChannel.close(promise: nil)
+                                        return
+                                    }
+                                }
+
+                                let relayHandler = UpstreamHTTPResponseRelayHandler(
+                                    clientChannel: clientChannel,
+                                    request: dummyReq,
+                                    needsResponseRewrite: needsResBuffering,
+                                    needsResponseBodyBuffer: needsBodyBuffer,
+                                    keepAlive: false,
+                                    rewriteEngine: rewriteEngine,
+                                    scriptRuntime: scriptRuntime,
+                                    scriptDispatchQueue: self.scriptDispatchQueue,
+                                    stats: self.stats
+                                )
+                                handlers.append(HTTPRequestEncoder())
+                                handlers.append(ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .dropBytes)))
+                                handlers.append(relayHandler)
+
+                                do {
+                                    try upstreamChannel.pipeline.syncOperations.addHandlers(handlers)
+                                    self.streamingUpstreamChannel = upstreamChannel
+                                    for pending in self.pendingStreamParts {
+                                        upstreamChannel.write(pending, promise: nil)
+                                    }
+                                    self.pendingStreamParts.removeAll(keepingCapacity: false)
+                                    upstreamChannel.flush()
+                                } catch {
+                                    self.upstreamConnectFailed = true
+                                    self.pendingStreamParts.removeAll(keepingCapacity: false)
+                                    upstreamChannel.close(promise: nil)
+                                    clientChannel.close(promise: nil)
+                                }
+                            },
+                            onError: { [weak self] _ in
+                                self?.upstreamConnectFailed = true
+                                self?.pendingStreamParts.removeAll(keepingCapacity: false)
+                                upstreamChannel.close(promise: nil)
+                                clientChannel.close(promise: nil)
+                            }
+                        )
+                    )
+                }
+
+            bootstrap.connect(host: "127.0.0.1", port: upstreamPort).whenFailure { [weak self] _ in
+                self?.upstreamConnectFailed = true
+                self?.pendingStreamParts.removeAll(keepingCapacity: false)
+                let errResp = MITMHTTPResponse(statusCode: 502, headers: [
+                    MITMHTTPHeader(name: "Content-Length", value: "0"),
+                ])
+                if clientChannel.isActive {
+                    eventLoop.execute {
+                        self?.writeResponse(errResp, to: context, keepAlive: false)
+                    }
+                }
+            }
         }
 
         private func processRequest(
@@ -809,7 +1083,7 @@
                             action: "重写请求"
                         )
                     }
-                    let needsBodyBuffer = needsResBuffering && self.rewriteEngine.needsResponseBodyBuffering(for: forwardedReq.url)
+                    let needsBodyBuffer = needsResBuffering && (self.rewriteEngine.needsResponseBodyBuffering(for: forwardedReq.url) || self.rewriteEngine.hasMatchingResponseScript(for: forwardedReq.url))
                     self.forwardUpstream(
                         context: context,
                         request: forwardedReq,

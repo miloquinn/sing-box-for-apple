@@ -819,13 +819,31 @@
             return MITMHTTPResponse(statusCode: rule.statusCode, headers: headers, body: body)
         }
 
-        /// Handles the most common Surge `http-response-jq` ad-stripping idiom: `del(.a.b, .c.d)`.
+        /// Handles the most common Surge `http-response-jq` ad-stripping idioms:
+        /// - `del(.a.b, .c.d)`
+        /// - `delpaths([["a","b"],["c","d"]])`
         private func applyBasicJQTransform(_ jsonString: String, expression: String) -> String? {
             let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("del("), trimmed.hasSuffix(")") else { return nil }
-            let inner = String(trimmed.dropFirst(4).dropLast())
-            let paths = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            guard !paths.isEmpty,
+            let pathLists: [[String]]
+            if trimmed.hasPrefix("del("), trimmed.hasSuffix(")") {
+                let inner = String(trimmed.dropFirst(4).dropLast())
+                pathLists = inner
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").map(String.init).filter { !$0.isEmpty } }
+                    .filter { !$0.isEmpty }
+            } else if trimmed.hasPrefix("delpaths("), trimmed.hasSuffix(")") {
+                let inner = String(trimmed.dropFirst(9).dropLast())
+                guard let innerData = inner.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: innerData, options: []) as? [[String]]
+                else {
+                    return nil
+                }
+                pathLists = parsed.filter { !$0.isEmpty }
+            } else {
+                return nil
+            }
+
+            guard !pathLists.isEmpty,
                   let data = jsonString.data(using: .utf8),
                   var obj = (try? JSONSerialization.jsonObject(with: data, options: [.mutableContainers])) as? [String: Any]
             else {
@@ -833,11 +851,8 @@
             }
 
             var changed = false
-            for path in paths {
-                let components = path.split(separator: ".").map(String.init).filter { !$0.isEmpty }
-                if !components.isEmpty, removeJSONPath(components, in: &obj) {
-                    changed = true
-                }
+            for components in pathLists where removeJSONPath(components, in: &obj) {
+                changed = true
             }
 
             guard changed,
