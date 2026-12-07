@@ -8,6 +8,42 @@ public enum ProfileModuleCompiler {
     public static let mitmOutboundTag = "__sba_mitm_out"
     public static let mitmUpstreamInboundTag = "__sba_mitm_upstream_in"
 
+    private static let defaultHTTPDNSDomains: [String] = [
+        "httpsdns.baidu.com",
+        "httpdns.baidu.com",
+        "httpdns.baidubce.com",
+        "httpdns.bcelive.com",
+        "httpdns.alicdn.com",
+        "httpdns-api.aliyuncs.com",
+        "httpdns-sc.aliyuncs.com",
+        "httpdns.danuoyi.tbcache.com",
+        "httpdns.c.cdnhwc2.com",
+        "dns.weixin.qq.com",
+        "dns.weixin.qq.com.cn",
+        "httpdns.n.netease.com",
+        "httpdns.music.163.com",
+        "httpdns.bilivideo.com",
+        "httpdns.meituan.com",
+        "httpdns.push.oppomobile.com",
+        "httpdns.ocloud.oppomobile.com",
+        "httpdns.zybang.com",
+        "httpdns.calorietech.com",
+        "httpdns.volcengineapi.com",
+        "hdns.ksyun.com",
+    ]
+
+    private static let defaultHTTPDNSIPCIDRs: [String] = [
+        "119.29.29.29/32",
+        "119.29.29.98/32",
+        "119.29.29.99/32",
+        "180.76.76.200/32",
+        "203.107.1.0/24",
+        "101.226.103.106/32",
+        "101.226.212.27/32",
+        "182.254.116.116/32",
+        "182.254.118.118/32",
+    ]
+
     public struct CompilationResult: Sendable {
         public let configContent: String
         public let didModify: Bool
@@ -57,7 +93,25 @@ public enum ProfileModuleCompiler {
 
         if bundle.hasL1Content || enableMITMRouting {
             didModify = true
-            appliedL1Count = bundle.rules.count + bundle.hosts.count
+            var effectiveRules = bundle.rules
+            if bundle.adblockEnabled && bundle.blockHTTPDNSEnabled {
+                var seen = Set(effectiveRules)
+                var httpdnsRules: [AdBlockRuleEntry] = []
+                for domain in defaultHTTPDNSDomains {
+                    let entry = AdBlockRuleEntry(kind: .domain, value: domain, action: .reject)
+                    if seen.insert(entry).inserted {
+                        httpdnsRules.append(entry)
+                    }
+                }
+                for cidr in defaultHTTPDNSIPCIDRs {
+                    let entry = AdBlockRuleEntry(kind: .ipCIDR, value: cidr, action: .reject)
+                    if seen.insert(entry).inserted {
+                        httpdnsRules.append(entry)
+                    }
+                }
+                effectiveRules = httpdnsRules + effectiveRules
+            }
+            appliedL1Count = effectiveRules.count + bundle.hosts.count
             let directOutboundTag = findDirectOutboundTag(in: root)
             var route = (root["route"] as? [String: Any]) ?? [:]
             var existingRouteRules = (route["rules"] as? [[String: Any]]) ?? []
@@ -78,14 +132,14 @@ public enum ProfileModuleCompiler {
             }
 
             // 1. L1 Module Rules (Direct exceptions + Reject + Reject-Drop)
-            let l1RouteRules = buildL1RouteRules(from: bundle.rules, directOutboundTag: directOutboundTag)
+            let l1RouteRules = buildL1RouteRules(from: effectiveRules, directOutboundTag: directOutboundTag)
             injectedRouteRules.append(contentsOf: l1RouteRules)
 
             // 2. L1 DNS Rules ([Host] entries + exact/suffix/regex domain rejects for fast DNS-level blocking)
-            if !bundle.hosts.isEmpty || !bundle.rules.isEmpty {
+            if !bundle.hosts.isEmpty || !effectiveRules.isEmpty {
                 var dns = (root["dns"] as? [String: Any]) ?? [:]
                 var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
-                let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts, rules: bundle.rules)
+                let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts, rules: effectiveRules)
                 if !l1DNSRules.isEmpty {
                     existingDNSRules.insert(contentsOf: l1DNSRules, at: 0)
                     dns["rules"] = existingDNSRules

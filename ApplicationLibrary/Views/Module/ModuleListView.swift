@@ -10,6 +10,7 @@ public struct ModuleListView: View {
     @State private var isUpdatingAll = false
     @State private var adblockEnabled = true
     @State private var mitmEnabled = false
+    @State private var blockHTTPDNSEnabled = true
     @State private var loadBalanceEnabled = false
     @State private var loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing
     #if !os(tvOS)
@@ -173,6 +174,18 @@ public struct ModuleListView: View {
                 }
             #endif
 
+            Toggle(isOn: $blockHTTPDNSEnabled) {
+                Label("Block HTTPDNS", systemImage: "network.slash")
+            }
+            .disabled(!adblockEnabled)
+            .onChangeCompat(of: blockHTTPDNSEnabled) { newValue in
+                Task {
+                    await SharedPreferences.blockHTTPDNSEnabled.set(newValue)
+                    await reloadServiceIfConnected()
+                    await refreshStatusOnly()
+                }
+            }
+
             Toggle(isOn: $loadBalanceEnabled) {
                 Label("Load Balance", systemImage: "arrow.triangle.branch")
             }
@@ -234,7 +247,21 @@ public struct ModuleListView: View {
 
         private var recordsSection: some View {
             let records = resolvedAppRecords(from: runtimeStatus?.appRecords ?? [])
+            let diagnostics = runtimeStatus?.hostDiagnostics ?? []
             return Section {
+                if !diagnostics.isEmpty {
+                    FormNavigationLink {
+                        MITMDiagnosticsView(diagnostics: diagnostics)
+                    } label: {
+                        HStack {
+                            Label("MITM Diagnostics", systemImage: "waveform.path.ecg")
+                            Spacer()
+                            Text("\(diagnostics.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if records.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "tray")
@@ -459,6 +486,7 @@ public struct ModuleListView: View {
     private func reloadData() async {
         adblockEnabled = await SharedPreferences.adblockEnabled.get()
         mitmEnabled = await SharedPreferences.mitmEnabled.get()
+        blockHTTPDNSEnabled = await SharedPreferences.blockHTTPDNSEnabled.get()
         loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
         loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
         do {
@@ -610,6 +638,56 @@ public struct ModuleListView: View {
         } catch {
             alert = AlertState(action: "reload service", error: error)
         }
+    }
+}
+
+private struct MITMDiagnosticsView: View {
+    let diagnostics: [MITMHostDiagnostic]
+
+    private func label(for status: String) -> (text: String, color: Color) {
+        switch status {
+        case "rewritten":
+            return (String(localized: "Rewritten"), .green)
+        case "h2Bypass":
+            return (String(localized: "H2 Bypass"), .orange)
+        case "tlsPinBypass":
+            return (String(localized: "TLS Pin Bypass"), .red)
+        default:
+            return (String(localized: "No Rule Hit"), .secondary)
+        }
+    }
+
+    var body: some View {
+        FormView {
+            Section("Recent MITM Hosts") {
+                ForEach(diagnostics) { item in
+                    let badge = label(for: item.status)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.host)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .lineLimit(1)
+                            Text("\(item.hitCount) hits · \(item.lastSeenAt.formatted(date: .omitted, time: .standard))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(badge.text)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(badge.color.opacity(0.14))
+                            .foregroundStyle(badge.color)
+                            .clipShape(Capsule())
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .navigationTitle("MITM Diagnostics")
+        #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 

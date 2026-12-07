@@ -74,6 +74,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                 status.interceptedRequestCount = counters.intercepted
                 status.rewrittenOrBlockedCount = counters.rewrittenOrBlocked
                 status.appRecords = counters.appRecords
+                status.hostDiagnostics = counters.hostDiagnostics
             }
         #endif
         stateLock.unlock()

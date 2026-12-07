@@ -376,6 +376,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
 
     public var adblockEnabled: Bool
     public var mitmEnabled: Bool
+    public var blockHTTPDNSEnabled: Bool
     public var loadBalanceEnabled: Bool
     public var loadBalanceStrategy: AdBlockLoadBalanceStrategy
     public var rules: [AdBlockRuleEntry]
@@ -395,6 +396,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public init(
         adblockEnabled: Bool = false,
         mitmEnabled: Bool = false,
+        blockHTTPDNSEnabled: Bool = true,
         loadBalanceEnabled: Bool = false,
         loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing,
         rules: [AdBlockRuleEntry] = [],
@@ -412,6 +414,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     ) {
         self.adblockEnabled = adblockEnabled
         self.mitmEnabled = mitmEnabled
+        self.blockHTTPDNSEnabled = blockHTTPDNSEnabled
         self.loadBalanceEnabled = loadBalanceEnabled
         self.loadBalanceStrategy = loadBalanceStrategy
         self.rules = rules
@@ -431,6 +434,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case adblockEnabled
         case mitmEnabled
+        case blockHTTPDNSEnabled
         case loadBalanceEnabled
         case loadBalanceStrategy
         case rules
@@ -451,6 +455,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         adblockEnabled = try container.decodeIfPresent(Bool.self, forKey: .adblockEnabled) ?? false
         mitmEnabled = try container.decodeIfPresent(Bool.self, forKey: .mitmEnabled) ?? false
+        blockHTTPDNSEnabled = try container.decodeIfPresent(Bool.self, forKey: .blockHTTPDNSEnabled) ?? true
         loadBalanceEnabled = try container.decodeIfPresent(Bool.self, forKey: .loadBalanceEnabled) ?? false
         loadBalanceStrategy = try container.decodeIfPresent(AdBlockLoadBalanceStrategy.self, forKey: .loadBalanceStrategy) ?? .consistentHashing
         rules = try container.decodeIfPresent([AdBlockRuleEntry].self, forKey: .rules) ?? []
@@ -468,7 +473,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     }
 
     public var hasL1Content: Bool {
-        adblockEnabled && (!rules.isEmpty || !hosts.isEmpty)
+        adblockEnabled && (!rules.isEmpty || !hosts.isEmpty || blockHTTPDNSEnabled)
     }
 
     public var hasActiveMITM: Bool {
@@ -546,6 +551,26 @@ public struct AdBlockAppRecord: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct MITMHostDiagnostic: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { host }
+    public var host: String
+    public var status: String
+    public var hitCount: Int
+    public var lastSeenAt: Date
+
+    public init(
+        host: String,
+        status: String,
+        hitCount: Int = 1,
+        lastSeenAt: Date = Date()
+    ) {
+        self.host = host
+        self.status = status
+        self.hitCount = hitCount
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
 public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
     public static let queryMessageData = Data("GET_ADBLOCK_STATUS".utf8)
     public static let clearRecordsMessageData = Data("CLEAR_ADBLOCK_RECORDS".utf8)
@@ -559,6 +584,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
     public var interceptedRequestCount: Int
     public var rewrittenOrBlockedCount: Int
     public var appRecords: [AdBlockAppRecord]
+    public var hostDiagnostics: [MITMHostDiagnostic]
     public var degradedReason: String?
     public var updatedAt: Date
 
@@ -572,6 +598,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         interceptedRequestCount: Int = 0,
         rewrittenOrBlockedCount: Int = 0,
         appRecords: [AdBlockAppRecord] = [],
+        hostDiagnostics: [MITMHostDiagnostic] = [],
         degradedReason: String? = nil,
         updatedAt: Date = Date()
     ) {
@@ -584,6 +611,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         self.interceptedRequestCount = interceptedRequestCount
         self.rewrittenOrBlockedCount = rewrittenOrBlockedCount
         self.appRecords = appRecords
+        self.hostDiagnostics = hostDiagnostics
         self.degradedReason = degradedReason
         self.updatedAt = updatedAt
     }
@@ -598,6 +626,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         case interceptedRequestCount
         case rewrittenOrBlockedCount
         case appRecords
+        case hostDiagnostics
         case degradedReason
         case updatedAt
     }
@@ -613,6 +642,7 @@ public struct AdBlockRuntimeStatus: Codable, Equatable, Sendable {
         interceptedRequestCount = try c.decodeIfPresent(Int.self, forKey: .interceptedRequestCount) ?? 0
         rewrittenOrBlockedCount = try c.decodeIfPresent(Int.self, forKey: .rewrittenOrBlockedCount) ?? 0
         appRecords = try c.decodeIfPresent([AdBlockAppRecord].self, forKey: .appRecords) ?? []
+        hostDiagnostics = try c.decodeIfPresent([MITMHostDiagnostic].self, forKey: .hostDiagnostics) ?? []
         degradedReason = try c.decodeIfPresent(String.self, forKey: .degradedReason)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }

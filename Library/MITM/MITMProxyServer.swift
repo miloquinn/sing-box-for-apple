@@ -20,12 +20,37 @@
         private var _interceptedRequests = 0
         private var _rewrittenOrBlocked = 0
         private var _appRecords: [String: AdBlockAppRecord] = [:]
+        private var _hostDiagnostics: [String: MITMHostDiagnostic] = [:]
 
         public init() {}
 
         public func recordInterceptedRequest() {
             lock.lock()
             _interceptedRequests += 1
+            lock.unlock()
+        }
+
+        public func recordHostDiagnostic(host: String, status: String) {
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return }
+            let now = Date()
+            lock.lock()
+            if var existing = _hostDiagnostics[key] {
+                existing.hitCount += 1
+                existing.lastSeenAt = now
+                // Keep stronger status ("rewritten" / "h2Bypass" / "tlsPinBypass") over passive "passthrough"
+                if status != "passthrough" || existing.status == "passthrough" {
+                    existing.status = status
+                }
+                _hostDiagnostics[key] = existing
+            } else {
+                _hostDiagnostics[key] = MITMHostDiagnostic(host: key, status: status, hitCount: 1, lastSeenAt: now)
+                if _hostDiagnostics.count > 40,
+                   let oldestKey = _hostDiagnostics.min(by: { $0.value.lastSeenAt < $1.value.lastSeenAt })?.key
+                {
+                    _hostDiagnostics.removeValue(forKey: oldestKey)
+                }
+            }
             lock.unlock()
         }
 
@@ -44,6 +69,22 @@
             )
             lock.lock()
             _rewrittenOrBlocked += 1
+            let hostKey = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !hostKey.isEmpty {
+                if var diag = _hostDiagnostics[hostKey] {
+                    diag.status = "rewritten"
+                    diag.hitCount += 1
+                    diag.lastSeenAt = now
+                    _hostDiagnostics[hostKey] = diag
+                } else {
+                    _hostDiagnostics[hostKey] = MITMHostDiagnostic(host: hostKey, status: "rewritten", hitCount: 1, lastSeenAt: now)
+                    if _hostDiagnostics.count > 40,
+                       let oldestKey = _hostDiagnostics.min(by: { $0.value.lastSeenAt < $1.value.lastSeenAt })?.key
+                    {
+                        _hostDiagnostics.removeValue(forKey: oldestKey)
+                    }
+                }
+            }
             if var existing = _appRecords[appName] {
                 existing.hitCount += 1
                 existing.lastHitAt = now
@@ -72,16 +113,18 @@
             lock.lock()
             _rewrittenOrBlocked = 0
             _appRecords.removeAll()
+            _hostDiagnostics.removeAll()
             lock.unlock()
         }
 
-        public func snapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord]) {
+        public func snapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord], hostDiagnostics: [MITMHostDiagnostic]) {
             lock.lock()
             let records = _appRecords.values.sorted { $0.lastHitAt > $1.lastHitAt }
+            let diagnostics = _hostDiagnostics.values.sorted { $0.lastSeenAt > $1.lastSeenAt }
             let intercepted = _interceptedRequests
             let rewritten = _rewrittenOrBlocked
             lock.unlock()
-            return (intercepted, rewritten, records)
+            return (intercepted, rewritten, records, diagnostics)
         }
     }
 
@@ -165,12 +208,14 @@
         }
     }
 
-    /// Thread-safe temporary bypass list for hosts that fail TLS handshake (e.g. certificate pinning).
+    /// Thread-safe temporary bypass list for hosts that repeatedly fail TLS cert validation (e.g. certificate pinning).
     private final class TLSBypassCache: @unchecked Sendable {
         private let lock = NSLock()
-        private let ttl: TimeInterval = 15 * 60
+        private let ttl: TimeInterval = 5 * 60
+        private let alertWindow: TimeInterval = 30
         private let maxEntries = 128
-        private var failures: [String: Date] = [:]
+        private var bypasses: [String: Date] = [:]
+        private var recentAlerts: [String: (count: Int, firstAt: Date)] = [:]
 
         func shouldBypass(_ host: String) -> Bool {
             let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -178,28 +223,55 @@
             let now = Date()
             lock.lock()
             defer { lock.unlock() }
-            guard let expiry = failures[key] else { return false }
+            guard let expiry = bypasses[key] else { return false }
             if expiry > now {
                 return true
             }
-            failures.removeValue(forKey: key)
+            bypasses.removeValue(forKey: key)
             return false
         }
 
-        func recordFailure(for host: String) {
+        func recordSuccess(for host: String) {
             let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !key.isEmpty else { return }
+            lock.lock()
+            recentAlerts.removeValue(forKey: key)
+            bypasses.removeValue(forKey: key)
+            lock.unlock()
+        }
+
+        @discardableResult
+        func recordFailure(for host: String) -> Bool {
+            let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { return false }
             let now = Date()
             lock.lock()
-            failures[key] = now.addingTimeInterval(ttl)
-            if failures.count > maxEntries {
-                let expiredKeys = failures.filter { $0.value <= now }.map(\.key)
-                for k in expiredKeys { failures.removeValue(forKey: k) }
-                if failures.count > maxEntries, let oldest = failures.min(by: { $0.value < $1.value })?.key {
-                    failures.removeValue(forKey: oldest)
+            defer { lock.unlock() }
+
+            if let existing = recentAlerts[key], now.timeIntervalSince(existing.firstAt) <= alertWindow {
+                let newCount = existing.count + 1
+                recentAlerts[key] = (count: newCount, firstAt: existing.firstAt)
+                if newCount >= 2 {
+                    recentAlerts.removeValue(forKey: key)
+                    bypasses[key] = now.addingTimeInterval(ttl)
+                    if bypasses.count > maxEntries {
+                        let expiredKeys = bypasses.filter { $0.value <= now }.map(\.key)
+                        for k in expiredKeys { bypasses.removeValue(forKey: k) }
+                        if bypasses.count > maxEntries, let oldest = bypasses.min(by: { $0.value < $1.value })?.key {
+                            bypasses.removeValue(forKey: oldest)
+                        }
+                    }
+                    return true
                 }
+                return false
             }
-            lock.unlock()
+
+            recentAlerts[key] = (count: 1, firstAt: now)
+            if recentAlerts.count > maxEntries {
+                let stale = recentAlerts.filter { now.timeIntervalSince($0.value.firstAt) > alertWindow }.map(\.key)
+                for k in stale { recentAlerts.removeValue(forKey: k) }
+            }
+            return false
         }
     }
 
@@ -223,7 +295,7 @@
 
         public private(set) var listenPort: Int = 0
 
-        public func statsSnapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord]) {
+        public func statsSnapshot() -> (intercepted: Int, rewrittenOrBlocked: Int, appRecords: [AdBlockAppRecord], hostDiagnostics: [MITMHostDiagnostic]) {
             stats.snapshot()
         }
 
@@ -555,10 +627,14 @@
             }
 
             let targetMatched = rewriteEngine.isMITMTarget(host: effectiveHost)
+            let tlsPinBypassed = tlsBypassCache.shouldBypass(effectiveHost)
             if isHTTP2Only && targetMatched {
+                stats.recordHostDiagnostic(host: effectiveHost, status: "h2Bypass")
                 logHandler?("(mitm) bypassing HTTP/2-only (gRPC) host \(effectiveHost) via raw tunnel")
+            } else if tlsPinBypassed && targetMatched {
+                stats.recordHostDiagnostic(host: effectiveHost, status: "tlsPinBypass")
             }
-            let shouldMITM = targetMatched && !isHTTP2Only && !tlsBypassCache.shouldBypass(effectiveHost)
+            let shouldMITM = targetMatched && !isHTTP2Only && !tlsPinBypassed
 
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
@@ -799,6 +875,9 @@
             let part = unwrapInboundIn(data)
             switch part {
             case let .head(head):
+                if isTLS && !didReceiveAnyHTTPRequest {
+                    tlsBypassCache.recordSuccess(for: targetHost)
+                }
                 didReceiveAnyHTTPRequest = true
                 currentHead = head
                 requestBodyBuffer.removeAll(keepingCapacity: false)
@@ -875,8 +954,8 @@
             }
         }
 
-        func errorCaught(context: ChannelHandlerContext, error _: Error) {
-            recordTLSHandshakeFailureIfNeeded()
+        func errorCaught(context: ChannelHandlerContext, error: Error) {
+            recordTLSHandshakeFailureIfNeeded(error: error)
             pendingStreamParts.removeAll(keepingCapacity: false)
             requestBodyBuffer.removeAll(keepingCapacity: false)
             streamingUpstreamChannel?.close(promise: nil)
@@ -885,16 +964,28 @@
         }
 
         func channelInactive(context _: ChannelHandlerContext) {
-            recordTLSHandshakeFailureIfNeeded()
             pendingStreamParts.removeAll(keepingCapacity: false)
             requestBodyBuffer.removeAll(keepingCapacity: false)
         }
 
-        private func recordTLSHandshakeFailureIfNeeded() {
+        private func recordTLSHandshakeFailureIfNeeded(error: Error) {
             guard isTLS, !didReceiveAnyHTTPRequest, !recordedTLSFailure else { return }
+            guard error is NIOSSLError else { return }
+            let desc = String(describing: error).lowercased()
+            guard desc.contains("unknown_ca")
+                || desc.contains("bad_certificate")
+                || desc.contains("certificate_unknown")
+                || desc.contains("certificate_revoked")
+                || desc.contains("certificate_expired")
+                || desc.contains("unsupported_certificate")
+            else {
+                return
+            }
             recordedTLSFailure = true
-            tlsBypassCache.recordFailure(for: targetHost)
-            logHandler?("(mitm) TLS handshake failed for \(targetHost) before HTTP; auto-bypassing host for 15m")
+            stats.recordHostDiagnostic(host: targetHost, status: "tlsPinBypass")
+            if tlsBypassCache.recordFailure(for: targetHost) {
+                logHandler?("(mitm) repeated TLS cert rejection for \(targetHost); auto-bypassing host for 5m")
+            }
         }
 
         private func enqueueOrWriteStreamPart(_ part: HTTPClientRequestPart) {
@@ -1404,6 +1495,7 @@
             case .end:
                 didFinish = true
                 if isStreamingPassthrough {
+                    stats.recordHostDiagnostic(host: request.host, status: "passthrough")
                     clientChannel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
                         if !self.keepAlive {
                             self.clientChannel.close(promise: nil)
@@ -1467,6 +1559,8 @@
                                     url: req.url,
                                     action: "响应净化"
                                 )
+                            } else {
+                                stats.recordHostDiagnostic(host: req.host, status: "passthrough")
                             }
                             clientChannel.eventLoop.execute {
                                 sendFinalResponse(updated)
@@ -1482,6 +1576,8 @@
                                 url: request.url,
                                 action: "响应净化"
                             )
+                        } else {
+                            stats.recordHostDiagnostic(host: request.host, status: "passthrough")
                         }
                         sendFinalResponse(updated)
                     }

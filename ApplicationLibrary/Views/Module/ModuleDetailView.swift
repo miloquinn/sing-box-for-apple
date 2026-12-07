@@ -66,7 +66,10 @@ public struct ModuleDetailView: View {
                                 FormTextItem("Map Local", "\(parsed.mapLocals.count)")
                             }
                             if parsed.scripts.count > 0 {
-                                FormTextItem("JS Scripts", "\(parsed.scripts.count)")
+                                let cachedCount = parsed.scripts.filter {
+                                    AdBlockModuleManager.readCachedScript(for: $0.scriptURL) != nil
+                                }.count
+                                FormTextItem("JS Scripts", "\(cachedCount) / \(parsed.scripts.count) cached")
                             }
                             if parsed.mitmHostnames.count > 0 {
                                 FormTextItem("MITM Hostnames", "\(parsed.mitmHostnames.count)")
@@ -93,25 +96,6 @@ public struct ModuleDetailView: View {
 
                         if !parsed.scripts.isEmpty {
                             Section("Scripts") {
-                                ForEach(Array(parsed.scripts.enumerated()), id: \.offset) { _, script in
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack {
-                                            Text(script.name)
-                                                .font(.subheadline)
-                                            Spacer()
-                                            let cached = AdBlockModuleManager.readCachedScript(for: script.scriptURL) != nil
-                                            Text(cached ? String(localized: "Cached") : String(localized: "Missing"))
-                                                .font(.caption)
-                                                .foregroundStyle(cached ? Color.secondary : Color.orange)
-                                        }
-                                        Text(script.scriptURL)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-
                                 let hasMissingScript = parsed.scripts.contains {
                                     AdBlockModuleManager.readCachedScript(for: $0.scriptURL) == nil
                                 }
@@ -129,6 +113,25 @@ public struct ModuleDetailView: View {
                                         }
                                     }
                                     .disabled(isRefreshingScripts)
+                                }
+
+                                ForEach(Array(parsed.scripts.enumerated()), id: \.offset) { _, script in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(script.name)
+                                                .font(.subheadline)
+                                            Spacer()
+                                            let cached = AdBlockModuleManager.readCachedScript(for: script.scriptURL) != nil
+                                            Text(cached ? String(localized: "Cached") : String(localized: "Missing"))
+                                                .font(.caption)
+                                                .foregroundStyle(cached ? Color.secondary : Color.orange)
+                                        }
+                                        Text(script.scriptURL)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }

@@ -252,6 +252,7 @@ public enum AdBlockModuleManager {
     public nonisolated static func buildRuntimeBundle() async -> ModuleRuntimeBundle {
         let adblockEnabled = await SharedPreferences.adblockEnabled.get()
         let mitmEnabled = await SharedPreferences.mitmEnabled.get()
+        let blockHTTPDNSEnabled = await SharedPreferences.blockHTTPDNSEnabled.get()
         let loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
         let loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
 
@@ -259,6 +260,7 @@ public enum AdBlockModuleManager {
             return ModuleRuntimeBundle(
                 adblockEnabled: false,
                 mitmEnabled: false,
+                blockHTTPDNSEnabled: false,
                 loadBalanceEnabled: loadBalanceEnabled,
                 loadBalanceStrategy: loadBalanceStrategy
             )
@@ -272,6 +274,7 @@ public enum AdBlockModuleManager {
             return ModuleRuntimeBundle(
                 adblockEnabled: false,
                 mitmEnabled: false,
+                blockHTTPDNSEnabled: false,
                 loadBalanceEnabled: loadBalanceEnabled,
                 loadBalanceStrategy: loadBalanceStrategy
             )
@@ -281,6 +284,7 @@ public enum AdBlockModuleManager {
             return ModuleRuntimeBundle(
                 adblockEnabled: true,
                 mitmEnabled: mitmEnabled,
+                blockHTTPDNSEnabled: blockHTTPDNSEnabled,
                 loadBalanceEnabled: loadBalanceEnabled,
                 loadBalanceStrategy: loadBalanceStrategy
             )
@@ -289,6 +293,7 @@ public enum AdBlockModuleManager {
         var bundle = ModuleRuntimeBundle(
             adblockEnabled: true,
             mitmEnabled: mitmEnabled,
+            blockHTTPDNSEnabled: blockHTTPDNSEnabled,
             loadBalanceEnabled: loadBalanceEnabled,
             loadBalanceStrategy: loadBalanceStrategy
         )
@@ -452,7 +457,7 @@ public enum AdBlockModuleManager {
     }
 
     private nonisolated static let schemePrefixRegex = try? NSRegularExpression(
-        pattern: "^\\^?(?:\\(\\?:https\\?\\)|https?\\??)(?::|\\\\:)(?://|\\\\/\\\\/)",
+        pattern: "^(?:\\(\\?[a-z]+\\))?\\^?(\\(?)?(?:\\(\\?:https\\?\\)|https?\\??)(?::|\\\\:)(?://|\\\\/\\\\/)",
         options: [.caseInsensitive]
     )
 
@@ -464,6 +469,14 @@ public enum AdBlockModuleManager {
               let swiftPrefixRange = Range(prefixMatch.range, in: trimmed)
         else {
             return nil
+        }
+
+        var openedBeforeScheme = false
+        if prefixMatch.numberOfRanges > 1,
+           let groupRange = Range(prefixMatch.range(at: 1), in: trimmed),
+           !groupRange.isEmpty
+        {
+            openedBeforeScheme = true
         }
 
         let rest = String(trimmed[swiftPrefixRange.upperBound...])
@@ -502,6 +515,10 @@ public enum AdBlockModuleManager {
                 }
                 if ch == ")" {
                     if parenDepth == 0 {
+                        if openedBeforeScheme {
+                            openedBeforeScheme = false
+                            continue
+                        }
                         return nil
                     }
                     parenDepth -= 1

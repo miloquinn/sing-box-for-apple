@@ -819,40 +819,65 @@
             return MITMHTTPResponse(statusCode: rule.statusCode, headers: headers, body: body)
         }
 
-        /// Handles the most common Surge `http-response-jq` ad-stripping idioms:
+        /// Handles common Surge `http-response-jq` ad-stripping idioms (including `|` pipelines):
         /// - `del(.a.b, .c.d)`
         /// - `delpaths([["a","b"],["c","d"]])`
+        /// - `.a.b = <json5_value>`
+        /// - `.a.b |= map(select(.k != "v"))` / `== "v"`
         private func applyBasicJQTransform(_ jsonString: String, expression: String) -> String? {
             let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pathLists: [[String]]
-            if trimmed.hasPrefix("del("), trimmed.hasSuffix(")") {
-                let inner = String(trimmed.dropFirst(4).dropLast())
-                pathLists = inner
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").map(String.init).filter { !$0.isEmpty } }
-                    .filter { !$0.isEmpty }
-            } else if trimmed.hasPrefix("delpaths("), trimmed.hasSuffix(")") {
-                let inner = String(trimmed.dropFirst(9).dropLast())
-                guard let innerData = inner.data(using: .utf8),
-                      let parsed = try? JSONSerialization.jsonObject(with: innerData, options: []) as? [[String]]
-                else {
-                    return nil
-                }
-                pathLists = parsed.filter { !$0.isEmpty }
-            } else {
-                return nil
-            }
-
-            guard !pathLists.isEmpty,
+            guard !trimmed.isEmpty,
                   let data = jsonString.data(using: .utf8),
                   var obj = (try? JSONSerialization.jsonObject(with: data, options: [.mutableContainers])) as? [String: Any]
             else {
                 return nil
             }
 
+            let stages = splitJQPipelineStages(trimmed)
             var changed = false
-            for components in pathLists where removeJSONPath(components, in: &obj) {
-                changed = true
+
+            for stage in stages {
+                let s = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.hasPrefix("del("), s.hasSuffix(")") {
+                    let inner = String(s.dropFirst(4).dropLast())
+                    let pathLists = inner
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".").map(String.init).filter { !$0.isEmpty } }
+                        .filter { !$0.isEmpty }
+                    for components in pathLists where removeJSONPath(components, in: &obj) {
+                        changed = true
+                    }
+                } else if s.hasPrefix("delpaths("), s.hasSuffix(")") {
+                    let inner = String(s.dropFirst(9).dropLast())
+                    if let innerData = inner.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: innerData, options: [.json5Allowed]) as? [[String]]
+                    {
+                        for components in parsed where !components.isEmpty && removeJSONPath(components, in: &obj) {
+                            changed = true
+                        }
+                    }
+                } else if let eqRange = findTopLevelAssignment(in: s, op: "|=") {
+                    let lhs = String(s[..<eqRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rhs = String(s[eqRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let components = lhs.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+                    if !components.isEmpty,
+                       let filter = parseSimpleMapSelect(rhs),
+                       applyMapSelectFilter(components: components, filter: filter, in: &obj)
+                    {
+                        changed = true
+                    }
+                } else if let eqRange = findTopLevelAssignment(in: s, op: "=") {
+                    let lhs = String(s[..<eqRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rhs = String(s[eqRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let components = lhs.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+                    if !components.isEmpty,
+                       let rhsData = rhs.data(using: .utf8),
+                       let rhsValue = try? JSONSerialization.jsonObject(with: rhsData, options: [.fragmentsAllowed, .json5Allowed]),
+                       setJSONPath(components, value: rhsValue, in: &obj)
+                    {
+                        changed = true
+                    }
+                }
             }
 
             guard changed,
@@ -862,6 +887,193 @@
                 return nil
             }
             return outStr
+        }
+
+        private func splitJQPipelineStages(_ expr: String) -> [String] {
+            var stages: [String] = []
+            var current = ""
+            var depthParen = 0
+            var depthBracket = 0
+            var depthBrace = 0
+            var inQuote = false
+            var escaped = false
+
+            for ch in expr {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                    continue
+                }
+                if ch == "\\" && inQuote {
+                    current.append(ch)
+                    escaped = true
+                    continue
+                }
+                if ch == "\"" {
+                    inQuote.toggle()
+                    current.append(ch)
+                    continue
+                }
+                if !inQuote {
+                    switch ch {
+                    case "(": depthParen += 1
+                    case ")": depthParen = max(0, depthParen - 1)
+                    case "[": depthBracket += 1
+                    case "]": depthBracket = max(0, depthBracket - 1)
+                    case "{": depthBrace += 1
+                    case "}": depthBrace = max(0, depthBrace - 1)
+                    case "|":
+                        if depthParen == 0 && depthBracket == 0 && depthBrace == 0 {
+                            stages.append(current)
+                            current = ""
+                            continue
+                        }
+                    default: break
+                    }
+                }
+                current.append(ch)
+            }
+            if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                stages.append(current)
+            }
+            return stages
+        }
+
+        private func findTopLevelAssignment(in stage: String, op: String) -> Range<String.Index>? {
+            var depthParen = 0
+            var depthBracket = 0
+            var depthBrace = 0
+            var inQuote = false
+            var escaped = false
+            var idx = stage.startIndex
+
+            while idx < stage.endIndex {
+                let ch = stage[idx]
+                if escaped {
+                    escaped = false
+                    idx = stage.index(after: idx)
+                    continue
+                }
+                if ch == "\\" && inQuote {
+                    escaped = true
+                    idx = stage.index(after: idx)
+                    continue
+                }
+                if ch == "\"" {
+                    inQuote.toggle()
+                } else if !inQuote {
+                    switch ch {
+                    case "(": depthParen += 1
+                    case ")": depthParen = max(0, depthParen - 1)
+                    case "[": depthBracket += 1
+                    case "]": depthBracket = max(0, depthBracket - 1)
+                    case "{": depthBrace += 1
+                    case "}": depthBrace = max(0, depthBrace - 1)
+                    default:
+                        if depthParen == 0 && depthBracket == 0 && depthBrace == 0,
+                           stage[idx...].hasPrefix(op)
+                        {
+                            let end = stage.index(idx, offsetBy: op.count)
+                            // Avoid mistaking == or != for =
+                            if op == "=" {
+                                if idx > stage.startIndex {
+                                    let prev = stage[stage.index(before: idx)]
+                                    if prev == "!" || prev == "=" || prev == "<" || prev == ">" || prev == "|" {
+                                        idx = stage.index(after: idx)
+                                        continue
+                                    }
+                                }
+                                if end < stage.endIndex && stage[end] == "=" {
+                                    idx = stage.index(after: end)
+                                    continue
+                                }
+                            }
+                            return idx ..< end
+                        }
+                    }
+                }
+                idx = stage.index(after: idx)
+            }
+            return nil
+        }
+
+        private struct SimpleMapSelectFilter {
+            let fieldPath: [String]
+            let isNegated: Bool
+            let matchValue: String
+        }
+
+        private func parseSimpleMapSelect(_ rhs: String) -> SimpleMapSelectFilter? {
+            let t = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.hasPrefix("map("), t.hasSuffix(")") else { return nil }
+            let innerMap = String(t.dropFirst(4).dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard innerMap.hasPrefix("select("), innerMap.hasSuffix(")") else { return nil }
+            let cond = String(innerMap.dropFirst(7).dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let op: String
+            let isNegated: Bool
+            if cond.contains("!=") {
+                op = "!="
+                isNegated = true
+            } else if cond.contains("==") {
+                op = "=="
+                isNegated = false
+            } else {
+                return nil
+            }
+            let parts = cond.components(separatedBy: op)
+            guard parts.count == 2 else { return nil }
+            let fieldParts = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: ".").map(String.init).filter { !$0.isEmpty }
+            guard !fieldParts.isEmpty else { return nil }
+            var valStr = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if valStr.hasPrefix("\""), valStr.hasSuffix("\""), valStr.count >= 2 {
+                valStr = String(valStr.dropFirst().dropLast())
+            }
+            return SimpleMapSelectFilter(fieldPath: fieldParts, isNegated: isNegated, matchValue: valStr)
+        }
+
+        private func applyMapSelectFilter(components: [String], filter: SimpleMapSelectFilter, in dict: inout [String: Any]) -> Bool {
+            guard let first = components.first else { return false }
+            if components.count == 1 {
+                guard let arr = dict[first] as? [[String: Any]] else { return false }
+                let filtered = arr.filter { item in
+                    var cur: Any? = item
+                    for key in filter.fieldPath {
+                        guard let m = cur as? [String: Any] else { cur = nil; break }
+                        cur = m[key]
+                    }
+                    let strVal = cur.map { "\($0)" } ?? ""
+                    let matches = strVal == filter.matchValue
+                    return filter.isNegated ? !matches : matches
+                }
+                if filtered.count != arr.count {
+                    dict[first] = filtered
+                    return true
+                }
+                return false
+            }
+            if var child = dict[first] as? [String: Any] {
+                let updated = applyMapSelectFilter(components: Array(components.dropFirst()), filter: filter, in: &child)
+                if updated { dict[first] = child }
+                return updated
+            }
+            return false
+        }
+
+        private func setJSONPath(_ components: [String], value: Any, in dict: inout [String: Any]) -> Bool {
+            guard let first = components.first else { return false }
+            if components.count == 1 {
+                guard dict[first] != nil else { return false }
+                dict[first] = value
+                return true
+            }
+            if var child = dict[first] as? [String: Any] {
+                let updated = setJSONPath(Array(components.dropFirst()), value: value, in: &child)
+                if updated { dict[first] = child }
+                return updated
+            }
+            return false
         }
 
         private func removeJSONPath(_ components: [String], in dict: inout [String: Any]) -> Bool {
