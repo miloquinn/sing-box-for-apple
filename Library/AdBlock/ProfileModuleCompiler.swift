@@ -535,6 +535,8 @@ public enum ProfileModuleCompiler {
         for raw in hostnames {
             let parsed = AdBlockPatternUtility.splitMITMHostAndPort(raw)
             if parsed.isExcluded { continue }
+            // Skip pure HTTP/2 gRPC hosts (e.g. grpc.biliapi.net) so they route directly without MITM loop overhead.
+            if parsed.host.lowercased().hasPrefix("grpc.") { continue }
             if let port = parsed.port {
                 ports.insert(port)
             }

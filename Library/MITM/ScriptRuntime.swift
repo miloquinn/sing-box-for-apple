@@ -19,7 +19,11 @@
         private let executionQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.js", qos: .userInitiated)
         private var sharedVM: JSVirtualMachine?
         private var idleCleanupWorkItem: DispatchWorkItem?
-        private static let idleVMTimeoutSeconds: TimeInterval = 45
+        #if os(iOS)
+            private static let idleVMTimeoutSeconds: TimeInterval = 10
+        #else
+            private static let idleVMTimeoutSeconds: TimeInterval = 45
+        #endif
         private let storeLock = NSLock()
         private var kvStore: [String: String] = [:]
         private let storeFileURL: URL?
@@ -66,6 +70,15 @@
             }
             idleCleanupWorkItem = workItem
             executionQueue.asyncAfter(deadline: .now() + Self.idleVMTimeoutSeconds, execute: workItem)
+        }
+
+        public func releaseVirtualMachineNow() {
+            executionQueue.async { [weak self] in
+                guard let self else { return }
+                self.idleCleanupWorkItem?.cancel()
+                self.idleCleanupWorkItem = nil
+                self.sharedVM = nil
+            }
         }
 
         // MARK: - Request Script

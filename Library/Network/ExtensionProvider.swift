@@ -375,8 +375,8 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     private func applyIOSGoMemoryTuning(mitmActive: Bool) {
         #if os(iOS)
             if mitmActive {
-                LibboxSetGoMemoryTuning(24 * 1024 * 1024, 25)
-                writeMessage("(mitm) Go memory tuning applied: GOMEMLIMIT=24MB, GOGC=25", level: .info)
+                LibboxSetGoMemoryTuning(16 * 1024 * 1024, 20)
+                writeMessage("(mitm) Go memory tuning applied: GOMEMLIMIT=16MB, GOGC=20", level: .info)
             } else {
                 LibboxSetGoMemoryTuning(32 * 1024 * 1024, 35)
             }

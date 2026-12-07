@@ -161,7 +161,14 @@
         private var lruOrder: [String] = []
 
         init(maxEntries: Int = 128) {
-            self.maxEntries = max(16, maxEntries)
+            self.maxEntries = max(4, maxEntries)
+        }
+
+        func clear() {
+            lock.lock()
+            entries.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
+            lock.unlock()
         }
 
         func context(for host: String, using ca: DynamicCertificateAuthority) throws -> NIOSSLContext {
@@ -205,6 +212,34 @@
             lock.unlock()
 
             return sslContext
+        }
+    }
+
+    private final class ActiveMITMCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count: Int = 0
+        private let limit: Int
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func tryAcquire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if limit > 0, count >= limit {
+                return false
+            }
+            count += 1
+            return true
+        }
+
+        func release() {
+            lock.lock()
+            if count > 0 {
+                count -= 1
+            }
+            lock.unlock()
         }
     }
 
@@ -281,11 +316,17 @@
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
         #if os(iOS)
-            private let sslContextCache = SSLContextCache(maxEntries: 8)
+            private let sslContextCache = SSLContextCache(maxEntries: 4)
         #else
             private let sslContextCache = SSLContextCache(maxEntries: 128)
         #endif
         private let tlsBypassCache = TLSBypassCache()
+        #if os(iOS)
+            private let activeMITMCounter = ActiveMITMCounter(limit: 10)
+        #else
+            private let activeMITMCounter = ActiveMITMCounter(limit: 0)
+        #endif
+        private var memoryPressureSource: DispatchSourceMemoryPressure?
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -342,6 +383,7 @@
             let ca = self.ca
             let sslContextCache = self.sslContextCache
             let tlsBypassCache = self.tlsBypassCache
+            let activeMITMCounter = self.activeMITMCounter
             let upstreamSSLContext = self.upstreamSSLContext
             let rewriteEngine = self.rewriteEngine
             let scriptRuntime = self.scriptRuntime
@@ -349,6 +391,19 @@
             let stats = self.stats
             let upstreamPortBox = self.upstreamPortBox
             let logHandler = self.logHandler
+
+            if memoryPressureSource == nil {
+                let source = DispatchSource.makeMemoryPressureSource(
+                    eventMask: [.warning, .critical],
+                    queue: DispatchQueue.global(qos: .utility)
+                )
+                source.setEventHandler { [weak sslContextCache, weak scriptRuntime] in
+                    sslContextCache?.clear()
+                    scriptRuntime?.releaseVirtualMachineNow()
+                }
+                source.resume()
+                memoryPressureSource = source
+            }
 
             let bootstrap = ServerBootstrap(group: eventLoopGroup)
                 .serverChannelOption(ChannelOptions.backlog, value: 128)
@@ -359,6 +414,7 @@
                             ca: ca,
                             sslContextCache: sslContextCache,
                             tlsBypassCache: tlsBypassCache,
+                            activeMITMCounter: activeMITMCounter,
                             upstreamSSLContext: upstreamSSLContext,
                             rewriteEngine: rewriteEngine,
                             scriptRuntime: scriptRuntime,
@@ -385,6 +441,8 @@
         }
 
         public func stop() {
+            memoryPressureSource?.cancel()
+            memoryPressureSource = nil
             if let ch = serverChannel {
                 serverChannel = nil
                 try? ch.close().wait()
@@ -468,6 +526,7 @@
         private let ca: DynamicCertificateAuthority
         private let sslContextCache: SSLContextCache
         private let tlsBypassCache: TLSBypassCache
+        private let activeMITMCounter: ActiveMITMCounter
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -484,6 +543,7 @@
             ca: DynamicCertificateAuthority,
             sslContextCache: SSLContextCache,
             tlsBypassCache: TLSBypassCache,
+            activeMITMCounter: ActiveMITMCounter,
             upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
@@ -495,6 +555,7 @@
             self.ca = ca
             self.sslContextCache = sslContextCache
             self.tlsBypassCache = tlsBypassCache
+            self.activeMITMCounter = activeMITMCounter
             self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
@@ -638,35 +699,41 @@
 
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
-                do {
-                    let sslContext = try sslContextCache.context(for: effectiveHost, using: ca)
-                    let sslHandler = NIOSSLServerHandler(context: sslContext)
+                if activeMITMCounter.tryAcquire() {
+                    do {
+                        let sslContext = try sslContextCache.context(for: effectiveHost, using: ca)
+                        let sslHandler = NIOSSLServerHandler(context: sslContext)
 
-                    let exchangeHandler = MITMHTTPExchangeHandler(
-                        targetHost: effectiveHost,
-                        targetPort: port,
-                        isTLS: true,
-                        tlsBypassCache: tlsBypassCache,
-                        upstreamSSLContext: upstreamSSLContext,
-                        rewriteEngine: rewriteEngine,
-                        scriptRuntime: scriptRuntime,
-                        scriptDispatchQueue: scriptDispatchQueue,
-                        stats: stats,
-                        upstreamPortBox: upstreamPortBox,
-                        logHandler: logHandler
-                    )
+                        let exchangeHandler = MITMHTTPExchangeHandler(
+                            targetHost: effectiveHost,
+                            targetPort: port,
+                            isTLS: true,
+                            tlsBypassCache: tlsBypassCache,
+                            activeMITMCounter: activeMITMCounter,
+                            upstreamSSLContext: upstreamSSLContext,
+                            rewriteEngine: rewriteEngine,
+                            scriptRuntime: scriptRuntime,
+                            scriptDispatchQueue: scriptDispatchQueue,
+                            stats: stats,
+                            upstreamPortBox: upstreamPortBox,
+                            logHandler: logHandler
+                        )
 
-                    try pipeline.syncOperations.addHandlers([
-                        sslHandler,
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-                        HTTPResponseEncoder(),
-                        exchangeHandler,
-                    ])
-                    context.fireChannelRead(wrapInboundOut(workingChunk))
-                    _ = pipeline.removeHandler(self)
-                    return
-                } catch {
-                    logHandler?("(mitm) cert/TLS init failed for \(effectiveHost): \(error), falling back to raw tunnel")
+                        try pipeline.syncOperations.addHandlers([
+                            sslHandler,
+                            ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
+                            HTTPResponseEncoder(),
+                            exchangeHandler,
+                        ])
+                        context.fireChannelRead(wrapInboundOut(workingChunk))
+                        _ = pipeline.removeHandler(self)
+                        return
+                    } catch {
+                        activeMITMCounter.release()
+                        logHandler?("(mitm) cert/TLS init failed for \(effectiveHost): \(error), falling back to raw tunnel")
+                    }
+                } else {
+                    stats.recordHostDiagnostic(host: effectiveHost, status: "passthrough")
                 }
             }
 
@@ -677,6 +744,7 @@
                     targetPort: port,
                     isTLS: false,
                     tlsBypassCache: tlsBypassCache,
+                    activeMITMCounter: nil,
                     upstreamSSLContext: upstreamSSLContext,
                     rewriteEngine: rewriteEngine,
                     scriptRuntime: scriptRuntime,
@@ -826,6 +894,7 @@
         private let targetPort: Int
         private let isTLS: Bool
         private let tlsBypassCache: TLSBypassCache
+        private let activeMITMCounter: ActiveMITMCounter?
         private let upstreamSSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
@@ -836,6 +905,7 @@
 
         private var didReceiveAnyHTTPRequest = false
         private var recordedTLSFailure = false
+        private var releasedActiveSlot = false
         private var currentHead: HTTPRequestHead?
         private var currentURL: String = ""
         private var requestBodyBuffer = Data()
@@ -850,6 +920,7 @@
             targetPort: Int,
             isTLS: Bool,
             tlsBypassCache: TLSBypassCache,
+            activeMITMCounter: ActiveMITMCounter?,
             upstreamSSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
@@ -862,6 +933,7 @@
             self.targetPort = targetPort
             self.isTLS = isTLS
             self.tlsBypassCache = tlsBypassCache
+            self.activeMITMCounter = activeMITMCounter
             self.upstreamSSLContext = upstreamSSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
@@ -869,6 +941,16 @@
             self.stats = stats
             self.upstreamPortBox = upstreamPortBox
             self.logHandler = logHandler
+        }
+
+        deinit {
+            releaseActiveSlotIfNeeded()
+        }
+
+        private func releaseActiveSlotIfNeeded() {
+            guard !releasedActiveSlot, let counter = activeMITMCounter else { return }
+            releasedActiveSlot = true
+            counter.release()
         }
 
         func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -927,6 +1009,7 @@
 
             case .end:
                 if isStreamingRequest {
+                    _ = context.channel.setOption(ChannelOptions.autoRead, value: false)
                     stats.recordInterceptedRequest()
                     enqueueOrWriteStreamPart(.end(nil))
                     currentHead = nil
@@ -949,13 +1032,16 @@
                     body: capturedBody
                 )
 
-                // Always close client HTTP/1.1 connection after response so keep-alive / EOF never desyncs.
-                processRequest(context: context, request: request, keepAlive: false)
+                // Pause client reads while handling this HTTP/1.1 transaction so keep-alive stays strictly serialized.
+                let keepAlive = head.isKeepAlive
+                _ = context.channel.setOption(ChannelOptions.autoRead, value: false)
+                processRequest(context: context, request: request, keepAlive: keepAlive)
             }
         }
 
         func errorCaught(context: ChannelHandlerContext, error: Error) {
             recordTLSHandshakeFailureIfNeeded(error: error)
+            releaseActiveSlotIfNeeded()
             pendingStreamParts.removeAll(keepingCapacity: false)
             requestBodyBuffer.removeAll(keepingCapacity: false)
             streamingUpstreamChannel?.close(promise: nil)
@@ -964,6 +1050,7 @@
         }
 
         func channelInactive(context _: ChannelHandlerContext) {
+            releaseActiveSlotIfNeeded()
             pendingStreamParts.removeAll(keepingCapacity: false)
             requestBodyBuffer.removeAll(keepingCapacity: false)
         }
@@ -1085,7 +1172,7 @@
                                     request: dummyReq,
                                     needsResponseRewrite: needsResBuffering,
                                     needsResponseBodyBuffer: needsBodyBuffer,
-                                    keepAlive: false,
+                                    keepAlive: head.isKeepAlive,
                                     rewriteEngine: rewriteEngine,
                                     scriptRuntime: scriptRuntime,
                                     scriptDispatchQueue: self.scriptDispatchQueue,
@@ -1210,9 +1297,7 @@
             if !nioHeaders.contains(name: "Content-Length") {
                 nioHeaders.add(name: "Content-Length", value: "\(response.body.count)")
             }
-            if !keepAlive {
-                nioHeaders.replaceOrAdd(name: "Connection", value: "close")
-            }
+            nioHeaders.replaceOrAdd(name: "Connection", value: keepAlive ? "keep-alive" : "close")
 
             let head = HTTPResponseHead(
                 version: .http1_1,
@@ -1225,9 +1310,16 @@
                 buf.writeBytes(response.body)
                 context.write(wrapOutboundOut(.body(.byteBuffer(buf))), promise: nil)
             }
+            let ch = context.channel
             context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
-                if !keepAlive {
-                    context.close(promise: nil)
+                if keepAlive {
+                    ch.eventLoop.execute {
+                        guard ch.isActive else { return }
+                        _ = ch.setOption(ChannelOptions.autoRead, value: true)
+                        ch.read()
+                    }
+                } else {
+                    ch.close(promise: nil)
                 }
             }
         }
@@ -1391,6 +1483,7 @@
         private var responseHead: HTTPResponseHead?
         private var bodyBuffer = Data()
         private var isStreamingPassthrough = false
+        private var effectiveKeepAlive = false
         private var didFinish = false
 
         init(
@@ -1422,14 +1515,18 @@
                 responseHead = head
                 let contentLen = head.headers.first(name: "Content-Length").flatMap { Int($0) }
                 let exceedsLimit = contentLen.map { $0 > rewriteEngine.bodyBufferLimit } ?? false
+                let hasExplicitFraming = head.headers.contains(name: "Content-Length")
+                    || head.headers.contains(name: "Transfer-Encoding")
+                    || head.status.code == 204
+                    || head.status.code == 304
+                    || (head.status.code >= 100 && head.status.code < 200)
+                effectiveKeepAlive = keepAlive && hasExplicitFraming
 
                 if !needsResponseRewrite || exceedsLimit {
                     // Fast zero-buffering streaming path
                     isStreamingPassthrough = true
                     var outHead = head
-                    if !keepAlive {
-                        outHead.headers.replaceOrAdd(name: "Connection", value: "close")
-                    }
+                    outHead.headers.replaceOrAdd(name: "Connection", value: effectiveKeepAlive ? "keep-alive" : "close")
                     clientChannel.writeAndFlush(HTTPServerResponsePart.head(outHead), promise: nil)
                 } else if !needsResponseBodyBuffer {
                     // Header-only rewrite/script: run immediately on head and stream body without buffering
@@ -1454,9 +1551,7 @@
                     for h in updated.headers {
                         outHeaders.add(name: h.name, value: h.value)
                     }
-                    if !keepAlive {
-                        outHeaders.replaceOrAdd(name: "Connection", value: "close")
-                    }
+                    outHeaders.replaceOrAdd(name: "Connection", value: effectiveKeepAlive ? "keep-alive" : "close")
                     let outHead = HTTPResponseHead(
                         version: .http1_1,
                         status: HTTPResponseStatus(statusCode: updated.statusCode, reasonPhrase: updated.reasonPhrase),
@@ -1475,9 +1570,7 @@
                         // Mid-stream overflow safeguard: flush buffered data immediately & switch to streaming passthrough!
                         isStreamingPassthrough = true
                         if var head = responseHead {
-                            if !keepAlive {
-                                head.headers.replaceOrAdd(name: "Connection", value: "close")
-                            }
+                            head.headers.replaceOrAdd(name: "Connection", value: effectiveKeepAlive ? "keep-alive" : "close")
                             clientChannel.write(HTTPServerResponsePart.head(head), promise: nil)
                         }
                         if !bodyBuffer.isEmpty {
@@ -1496,9 +1589,17 @@
                 didFinish = true
                 if isStreamingPassthrough {
                     stats.recordHostDiagnostic(host: request.host, status: "passthrough")
-                    clientChannel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
-                        if !self.keepAlive {
-                            self.clientChannel.close(promise: nil)
+                    let ch = self.clientChannel
+                    let ka = self.effectiveKeepAlive
+                    ch.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
+                        if ka {
+                            ch.eventLoop.execute {
+                                guard ch.isActive else { return }
+                                _ = ch.setOption(ChannelOptions.autoRead, value: true)
+                                ch.read()
+                            }
+                        } else {
+                            ch.close(promise: nil)
                         }
                     }
                     context.close(promise: nil)
@@ -1522,9 +1623,7 @@
                         }
                         outHeaders.remove(name: "Transfer-Encoding")
                         outHeaders.replaceOrAdd(name: "Content-Length", value: "\(updated.body.count)")
-                        if !keepAlive {
-                            outHeaders.replaceOrAdd(name: "Connection", value: "close")
-                        }
+                        outHeaders.replaceOrAdd(name: "Connection", value: keepAlive ? "keep-alive" : "close")
 
                         let outHead = HTTPResponseHead(
                             version: .http1_1,
@@ -1538,7 +1637,13 @@
                             clientChannel.write(HTTPServerResponsePart.body(.byteBuffer(outBuf)), promise: nil)
                         }
                         clientChannel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
-                            if !keepAlive {
+                            if keepAlive {
+                                clientChannel.eventLoop.execute {
+                                    guard clientChannel.isActive else { return }
+                                    _ = clientChannel.setOption(ChannelOptions.autoRead, value: true)
+                                    clientChannel.read()
+                                }
+                            } else {
                                 clientChannel.close(promise: nil)
                             }
                         }
