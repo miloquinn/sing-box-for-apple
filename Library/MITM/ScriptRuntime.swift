@@ -18,11 +18,14 @@
     public final class ScriptRuntime: @unchecked Sendable {
         private let executionQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.js", qos: .userInitiated)
         private var sharedVM: JSVirtualMachine?
+        private var lastExecutionTime: Date = .distantPast
         private var idleCleanupWorkItem: DispatchWorkItem?
         #if os(iOS)
-            private static let idleVMTimeoutSeconds: TimeInterval = 10
+            // Avoid tearing down and recreating JSVirtualMachine every 10s during active browsing,
+            // which leaks/fragments JSC bmalloc dirty pages in iOS NetworkExtension phys_footprint.
+            private static let idleVMTimeoutSeconds: TimeInterval = 120
         #else
-            private static let idleVMTimeoutSeconds: TimeInterval = 45
+            private static let idleVMTimeoutSeconds: TimeInterval = 180
         #endif
         private let storeLock = NSLock()
         private var kvStore: [String: String] = [:]
@@ -50,9 +53,16 @@
             }
         }
 
+        deinit {
+            idleCleanupWorkItem?.cancel()
+            idleCleanupWorkItem = nil
+            sharedVM = nil
+        }
+
         private func ensureVirtualMachine() -> JSVirtualMachine? {
             idleCleanupWorkItem?.cancel()
             idleCleanupWorkItem = nil
+            lastExecutionTime = Date()
             if let vm = sharedVM {
                 return vm
             }
@@ -81,6 +91,19 @@
             }
         }
 
+        public func handleMemoryPressure(critical: Bool) {
+            executionQueue.async { [weak self] in
+                guard let self, self.sharedVM != nil else { return }
+                // Under critical pressure or when idle >= 15s, drop the VM; during active bursts on mere warning,
+                // avoid destroy+recreate thrashing which inflates JSC bmalloc dirty pages.
+                if critical || Date().timeIntervalSince(self.lastExecutionTime) >= 15 {
+                    self.idleCleanupWorkItem?.cancel()
+                    self.idleCleanupWorkItem = nil
+                    self.sharedVM = nil
+                }
+            }
+        }
+
         // MARK: - Request Script
 
         public func executeRequestScript(
@@ -103,13 +126,16 @@
             guard let vm = ensureVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
                 return .passthrough
             }
+            var doneResult: JSValue?
             defer {
+                doneResult = nil
+                ctx.setObject(nil, forKeyedSubscript: "$request" as NSString)
+                ctx.setObject(nil, forKeyedSubscript: "$done" as NSString)
                 JSGarbageCollect(ctx.jsGlobalContextRef)
                 scheduleIdleVMCleanupLocked()
             }
 
             let semaphore = DispatchSemaphore(value: 0)
-            var doneResult: JSValue?
             var completed = false
             let completionLock = NSLock()
 
@@ -121,12 +147,16 @@
             reqObj.setObject(request.method, forKeyedSubscript: "method" as NSString)
             reqObj.setObject(request.headersDictionary, forKeyedSubscript: "headers" as NSString)
             if rule.requiresBody && !request.body.isEmpty {
+                let needsBodyBytes = rule.binaryBodyMode || source.contains("bodyBytes")
+                let bodyBytesVal: JSValue? = needsBodyBytes ? makeUint8Array(from: request.body, in: ctx) : nil
                 if rule.binaryBodyMode {
-                    reqObj.setObject(makeUint8Array(from: request.body, in: ctx), forKeyedSubscript: "body" as NSString)
+                    reqObj.setObject(bodyBytesVal, forKeyedSubscript: "body" as NSString)
                 } else {
                     reqObj.setObject(String(data: request.body, encoding: .utf8) ?? "", forKeyedSubscript: "body" as NSString)
                 }
-                reqObj.setObject(makeUint8Array(from: request.body, in: ctx), forKeyedSubscript: "bodyBytes" as NSString)
+                if let bodyBytesVal {
+                    reqObj.setObject(bodyBytesVal, forKeyedSubscript: "bodyBytes" as NSString)
+                }
             }
             ctx.setObject(reqObj, forKeyedSubscript: "$request" as NSString)
 
@@ -252,13 +282,17 @@
             guard let vm = ensureVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else {
                 return nil
             }
+            var doneResult: JSValue?
             defer {
+                doneResult = nil
+                ctx.setObject(nil, forKeyedSubscript: "$request" as NSString)
+                ctx.setObject(nil, forKeyedSubscript: "$response" as NSString)
+                ctx.setObject(nil, forKeyedSubscript: "$done" as NSString)
                 JSGarbageCollect(ctx.jsGlobalContextRef)
                 scheduleIdleVMCleanupLocked()
             }
 
             let semaphore = DispatchSemaphore(value: 0)
-            var doneResult: JSValue?
             var completed = false
             let completionLock = NSLock()
 
@@ -278,14 +312,18 @@
             resObj.setObject(response.headersDictionary, forKeyedSubscript: "headers" as NSString)
 
             if rule.requiresBody {
+                let needsBodyBytes = rule.binaryBodyMode || source.contains("bodyBytes")
+                let bodyBytesVal: JSValue? = needsBodyBytes ? makeUint8Array(from: response.body, in: ctx) : nil
                 if rule.binaryBodyMode {
-                    resObj.setObject(makeUint8Array(from: response.body, in: ctx), forKeyedSubscript: "body" as NSString)
+                    resObj.setObject(bodyBytesVal, forKeyedSubscript: "body" as NSString)
                 } else if let text = String(data: response.body, encoding: .utf8) {
                     resObj.setObject(text, forKeyedSubscript: "body" as NSString)
                 } else {
                     resObj.setObject("", forKeyedSubscript: "body" as NSString)
                 }
-                resObj.setObject(makeUint8Array(from: response.body, in: ctx), forKeyedSubscript: "bodyBytes" as NSString)
+                if let bodyBytesVal {
+                    resObj.setObject(bodyBytesVal, forKeyedSubscript: "bodyBytes" as NSString)
+                }
             }
             ctx.setObject(resObj, forKeyedSubscript: "$response" as NSString)
 
@@ -486,18 +524,18 @@
         // MARK: - TypedArray / Body Extraction Helpers
 
         private func makeUint8Array(from data: Data, in ctx: JSContext) -> JSValue {
-            let bytes = [UInt8](data)
+            let count = data.count
             guard let ctor = ctx.objectForKeyedSubscript("Uint8Array"),
-                  let array = ctor.construct(withArguments: [bytes.count])
+                  let array = ctor.construct(withArguments: [count])
             else {
                 return JSValue(undefinedIn: ctx)
             }
-            if !bytes.isEmpty,
+            if count > 0,
                let ptr = JSObjectGetTypedArrayBytesPtr(ctx.jsGlobalContextRef, array.jsValueRef, nil)
             {
-                bytes.withUnsafeBytes { raw in
+                data.withUnsafeBytes { raw in
                     if let src = raw.baseAddress {
-                        memcpy(ptr, src, bytes.count)
+                        memcpy(ptr, src, count)
                     }
                 }
             }
@@ -622,7 +660,11 @@
             }
 
             let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.httpMaximumConnectionsPerHost = 2
             if let port = upstreamProxyPortProvider(), port > 0, port <= Int(UInt16.max) {
+
                 if #available(iOS 17.0, macOS 14.0, *) {
                     if let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) {
                         config.proxyConfigurations = [

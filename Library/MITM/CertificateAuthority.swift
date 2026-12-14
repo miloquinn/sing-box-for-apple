@@ -328,8 +328,16 @@
             caPrivateKey = try P256.Signing.PrivateKey(rawRepresentation: credentials.privateKeyRaw)
             leafPrivateKey = try P256.Signing.PrivateKey(rawRepresentation: credentials.leafPrivateKeyRaw)
             leafPrivateKeyPKCS8DER = [UInt8](leafPrivateKey.derRepresentation)
-            self.maxCacheSize = max(16, maxCacheSize)
+            self.maxCacheSize = max(4, maxCacheSize)
         }
+
+        public func clearCache() {
+            lock.lock()
+            cache.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
+            lock.unlock()
+        }
+
 
         public func identity(for hostname: String) throws -> LeafIdentity {
             let normalized = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

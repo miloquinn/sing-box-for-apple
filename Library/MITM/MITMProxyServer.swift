@@ -312,17 +312,23 @@
 
     public final class MITMProxyServer: @unchecked Sendable {
         private let eventLoopGroup: MultiThreadedEventLoopGroup
-        private let scriptDispatchQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.script-worker", qos: .userInitiated, attributes: .concurrent)
+        // Serial worker queue prevents piling up concurrent GCD threads (512KB stack each)
+        // all blocked waiting on ScriptRuntime's serial executionQueue.
+        private let scriptDispatchQueue = DispatchQueue(label: "io.nekohasekai.sfa.mitm.script-worker", qos: .userInitiated)
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
         #if os(iOS)
             private let sslContextCache = SSLContextCache(maxEntries: 4)
+            fileprivate static let clientIdleTimeout: TimeAmount = .seconds(45)
+            fileprivate static let upstreamReadTimeout: TimeAmount = .seconds(30)
         #else
             private let sslContextCache = SSLContextCache(maxEntries: 128)
+            fileprivate static let clientIdleTimeout: TimeAmount = .seconds(120)
+            fileprivate static let upstreamReadTimeout: TimeAmount = .seconds(60)
         #endif
         private let tlsBypassCache = TLSBypassCache()
         #if os(iOS)
-            private let activeMITMCounter = ActiveMITMCounter(limit: 10)
+            private let activeMITMCounter = ActiveMITMCounter(limit: 6)
         #else
             private let activeMITMCounter = ActiveMITMCounter(limit: 0)
         #endif
@@ -361,7 +367,11 @@
             }
             let portBox = UpstreamPortBox(upstreamSocksPort)
             upstreamPortBox = portBox
-            ca = try DynamicCertificateAuthority(credentials: credentials)
+            #if os(iOS)
+                ca = try DynamicCertificateAuthority(credentials: credentials, maxCacheSize: 16)
+            #else
+                ca = try DynamicCertificateAuthority(credentials: credentials, maxCacheSize: 128)
+            #endif
             var upstreamTLS = TLSConfiguration.makeClientConfiguration()
             upstreamTLS.applicationProtocols = ["http/1.1"]
             upstreamSSLContext = try NIOSSLContext(configuration: upstreamTLS)
@@ -397,19 +407,24 @@
                     eventMask: [.warning, .critical],
                     queue: DispatchQueue.global(qos: .utility)
                 )
-                source.setEventHandler { [weak sslContextCache, weak scriptRuntime] in
+                source.setEventHandler { [weak source, weak sslContextCache, weak ca, weak rewriteEngine, weak scriptRuntime] in
+                    let isCritical = source?.data.contains(.critical) ?? false
                     sslContextCache?.clear()
-                    scriptRuntime?.releaseVirtualMachineNow()
+                    ca?.clearCache()
+                    rewriteEngine?.clearCaches()
+                    scriptRuntime?.handleMemoryPressure(critical: isCritical)
                 }
                 source.resume()
                 memoryPressureSource = source
             }
 
+            let clientIdleTimeout = Self.clientIdleTimeout
             let bootstrap = ServerBootstrap(group: eventLoopGroup)
                 .serverChannelOption(ChannelOptions.backlog, value: 128)
                 .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
                 .childChannelInitializer { channel in
-                    channel.pipeline.addHandler(
+                    channel.pipeline.addHandlers([
+                        IdleStateHandler(allTimeout: clientIdleTimeout),
                         MITMConnectHandshakeHandler(
                             ca: ca,
                             sslContextCache: sslContextCache,
@@ -422,8 +437,8 @@
                             stats: stats,
                             upstreamPortBox: upstreamPortBox,
                             logHandler: logHandler
-                        )
-                    )
+                        ),
+                    ])
                 }
                 .childChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
                 .childChannelOption(ChannelOptions.maxMessagesPerRead, value: 16)
@@ -448,6 +463,10 @@
                 try? ch.close().wait()
             }
             try? eventLoopGroup.syncShutdownGracefully()
+            sslContextCache.clear()
+            ca.clearCache()
+            rewriteEngine.clearCaches()
+            scriptRuntime.releaseVirtualMachineNow()
             listenPort = 0
         }
 
@@ -609,7 +628,19 @@
             }
         }
 
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            if event is IdleStateHandler.IdleStateEvent {
+                headerBuffer.removeAll(keepingCapacity: false)
+                payloadBuffer = nil
+                context.close(promise: nil)
+                return
+            }
+            context.fireUserInboundEventTriggered(event)
+        }
+
         func errorCaught(context: ChannelHandlerContext, error _: Error) {
+            headerBuffer.removeAll(keepingCapacity: false)
+            payloadBuffer = nil
             context.close(promise: nil)
         }
 
@@ -1049,10 +1080,25 @@
             context.close(promise: nil)
         }
 
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            if event is IdleStateHandler.IdleStateEvent {
+                releaseActiveSlotIfNeeded()
+                pendingStreamParts.removeAll(keepingCapacity: false)
+                requestBodyBuffer.removeAll(keepingCapacity: false)
+                streamingUpstreamChannel?.close(promise: nil)
+                streamingUpstreamChannel = nil
+                context.close(promise: nil)
+                return
+            }
+            context.fireUserInboundEventTriggered(event)
+        }
+
         func channelInactive(context _: ChannelHandlerContext) {
             releaseActiveSlotIfNeeded()
             pendingStreamParts.removeAll(keepingCapacity: false)
             requestBodyBuffer.removeAll(keepingCapacity: false)
+            streamingUpstreamChannel?.close(promise: nil)
+            streamingUpstreamChannel = nil
         }
 
         private func recordTLSHandshakeFailureIfNeeded(error: Error) {
@@ -1178,6 +1224,7 @@
                                     scriptDispatchQueue: self.scriptDispatchQueue,
                                     stats: self.stats
                                 )
+                                handlers.append(IdleStateHandler(readTimeout: MITMProxyServer.upstreamReadTimeout))
                                 handlers.append(HTTPRequestEncoder())
                                 handlers.append(ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .dropBytes)))
                                 handlers.append(relayHandler)
@@ -1374,6 +1421,7 @@
                                     stats: self.stats
                                 )
 
+                                handlers.append(IdleStateHandler(readTimeout: MITMProxyServer.upstreamReadTimeout))
                                 handlers.append(HTTPRequestEncoder())
                                 handlers.append(ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .dropBytes)))
                                 handlers.append(relayHandler)
@@ -1692,7 +1740,29 @@
             }
         }
 
+        func handlerAdded(context: ChannelHandlerContext) {
+            let upstreamChannel = context.channel
+            clientChannel.closeFuture.whenComplete { _ in
+                if upstreamChannel.isActive {
+                    upstreamChannel.close(promise: nil)
+                }
+            }
+        }
+
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            if event is IdleStateHandler.IdleStateEvent {
+                bodyBuffer.removeAll(keepingCapacity: false)
+                context.close(promise: nil)
+                if !didFinish {
+                    clientChannel.close(promise: nil)
+                }
+                return
+            }
+            context.fireUserInboundEventTriggered(event)
+        }
+
         func errorCaught(context: ChannelHandlerContext, error _: Error) {
+            bodyBuffer.removeAll(keepingCapacity: false)
             context.close(promise: nil)
             if !didFinish {
                 clientChannel.close(promise: nil)
@@ -1700,6 +1770,7 @@
         }
 
         func channelInactive(context _: ChannelHandlerContext) {
+            bodyBuffer.removeAll(keepingCapacity: false)
             if !didFinish {
                 clientChannel.close(promise: nil)
             }
@@ -1856,7 +1927,7 @@
                             targetHost: targetHost,
                             targetPort: targetPort,
                             onConnected: { [weak self] in
-                                guard let self else {
+                                guard let self, clientChannel.isActive else {
                                     upstream.close(promise: nil)
                                     return
                                 }
@@ -1866,9 +1937,10 @@
                                     for chunk in self.pendingChunks {
                                         upstream.write(chunk, promise: nil)
                                     }
-                                    self.pendingChunks.removeAll()
+                                    self.pendingChunks.removeAll(keepingCapacity: false)
                                     upstream.flush()
                                 } catch {
+                                    self.pendingChunks.removeAll(keepingCapacity: false)
                                     upstream.close(promise: nil)
                                     clientChannel.close(promise: nil)
                                 }
@@ -1901,12 +1973,25 @@
             }
         }
 
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            if event is IdleStateHandler.IdleStateEvent {
+                pendingChunks.removeAll(keepingCapacity: false)
+                upstreamChannel?.close(promise: nil)
+                upstreamChannel = nil
+                context.close(promise: nil)
+                return
+            }
+            context.fireUserInboundEventTriggered(event)
+        }
+
         func channelInactive(context _: ChannelHandlerContext) {
+            pendingChunks.removeAll(keepingCapacity: false)
             upstreamChannel?.close(promise: nil)
             upstreamChannel = nil
         }
 
         func errorCaught(context: ChannelHandlerContext, error _: Error) {
+            pendingChunks.removeAll(keepingCapacity: false)
             upstreamChannel?.close(promise: nil)
             upstreamChannel = nil
             context.close(promise: nil)

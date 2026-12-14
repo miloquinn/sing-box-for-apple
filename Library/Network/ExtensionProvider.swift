@@ -264,7 +264,11 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         options.workingPath = workingPath
         options.tempPath = tempPath
 
-        options.logMaxLines = 3000
+        #if os(iOS)
+            options.logMaxLines = 1000
+        #else
+            options.logMaxLines = 3000
+        #endif
         options.debug = Variant.inDebug
         options.crashReportSource = "NetworkExtension"
         options.appVersion = Bundle.application.versionNumber
@@ -288,8 +292,8 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #else
             options.oomKillerEnabled = true
             #if os(iOS)
-                options.goMemoryLimit = 32 * 1024 * 1024
-                options.goGCPercent = 35
+                options.goMemoryLimit = 36 * 1024 * 1024
+                options.goGCPercent = 50
             #endif
         #endif
         options.powerReportEnabled = (effectiveOptions["powerReportEnabled"] as? NSNumber)?.boolValue ?? false
@@ -375,15 +379,23 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     private func applyIOSGoMemoryTuning(mitmActive: Bool) {
         #if os(iOS)
             if mitmActive {
-                LibboxSetGoMemoryTuning(16 * 1024 * 1024, 20)
-                writeMessage("(mitm) Go memory tuning applied: GOMEMLIMIT=16MB, GOGC=20", level: .info)
+                // Keep GOMEMLIMIT safely above Go's ~20-21MB irreducible runtime baseline on iOS
+                // (setting it below baseline causes permanent 300-600 GC/sec CPU thrashing and sync.Pool misses).
+                LibboxSetGoMemoryTuning(28 * 1024 * 1024, 35)
+                writeMessage("(mitm) Go memory tuning applied: GOMEMLIMIT=28MB, GOGC=35", level: .info)
             } else {
-                LibboxSetGoMemoryTuning(32 * 1024 * 1024, 35)
+                LibboxSetGoMemoryTuning(36 * 1024 * 1024, 50)
             }
         #endif
     }
 
     private func prepareCompiledConfig(rawConfig: String) -> (configContent: String, didModify: Bool) {
+        autoreleasepool {
+            prepareCompiledConfigInner(rawConfig: rawConfig)
+        }
+    }
+
+    private func prepareCompiledConfigInner(rawConfig: String) -> (configContent: String, didModify: Bool) {
         stopMITMProxy()
 
         guard let bundleData = tunnelOptions?[ModuleRuntimeBundle.startOptionsKey] as? Data else {
@@ -400,6 +412,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             setAdBlockStatus(AdBlockRuntimeStatus(state: .degraded, degradedReason: error.localizedDescription))
             return (rawConfig, false)
         }
+
 
         guard !bundle.isEffectivelyEmpty else {
             applyIOSGoMemoryTuning(mitmActive: false)

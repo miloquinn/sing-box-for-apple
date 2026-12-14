@@ -644,9 +644,17 @@
             return response
         }
 
+        public func clearCaches() {
+            scriptSourceLock.lock()
+            lazyScriptCache.removeAll(keepingCapacity: false)
+            missingScriptURLs.removeAll(keepingCapacity: false)
+            scriptSourceLock.unlock()
+        }
+
         // MARK: - Helpers
 
         private func resolveScriptSource(for scriptURL: String) -> String? {
+
             if let bundled = bundledScriptSources[scriptURL], !bundled.isEmpty {
                 return bundled
             }
