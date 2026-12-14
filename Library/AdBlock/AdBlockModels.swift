@@ -377,6 +377,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public var adblockEnabled: Bool
     public var mitmEnabled: Bool
     public var blockHTTPDNSEnabled: Bool
+    public var awAvenueEnabled: Bool
     public var loadBalanceEnabled: Bool
     public var loadBalanceStrategy: AdBlockLoadBalanceStrategy
     public var rules: [AdBlockRuleEntry]
@@ -392,11 +393,18 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
     public var mitmExcludedHostnames: [String]
     public var appHostMap: [String: String]
     public var caCredentials: MITMCACredentials?
+    /// Optional App-Group relative path to precompiled `adblock_domain.json` (shared between DNS NXDOMAIN & route reject).
+    public var domainRuleSetRelativePath: String?
+    /// Optional App-Group relative path to precompiled `adblock_ip.json` (route IP CIDR reject).
+    public var ipRuleSetRelativePath: String?
+    /// Total L1 rules written into precompiled rule-set files so `rules` array can be omitted from the IPC bundle.
+    public var precompiledL1RuleCount: Int
 
     public init(
         adblockEnabled: Bool = false,
         mitmEnabled: Bool = false,
         blockHTTPDNSEnabled: Bool = true,
+        awAvenueEnabled: Bool = true,
         loadBalanceEnabled: Bool = false,
         loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing,
         rules: [AdBlockRuleEntry] = [],
@@ -410,11 +418,15 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         mitmHostnames: [String] = [],
         mitmExcludedHostnames: [String] = [],
         appHostMap: [String: String] = [:],
-        caCredentials: MITMCACredentials? = nil
+        caCredentials: MITMCACredentials? = nil,
+        domainRuleSetRelativePath: String? = nil,
+        ipRuleSetRelativePath: String? = nil,
+        precompiledL1RuleCount: Int = 0
     ) {
         self.adblockEnabled = adblockEnabled
         self.mitmEnabled = mitmEnabled
         self.blockHTTPDNSEnabled = blockHTTPDNSEnabled
+        self.awAvenueEnabled = awAvenueEnabled
         self.loadBalanceEnabled = loadBalanceEnabled
         self.loadBalanceStrategy = loadBalanceStrategy
         self.rules = rules
@@ -429,12 +441,16 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         self.mitmExcludedHostnames = mitmExcludedHostnames
         self.appHostMap = appHostMap
         self.caCredentials = caCredentials
+        self.domainRuleSetRelativePath = domainRuleSetRelativePath
+        self.ipRuleSetRelativePath = ipRuleSetRelativePath
+        self.precompiledL1RuleCount = precompiledL1RuleCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case adblockEnabled
         case mitmEnabled
         case blockHTTPDNSEnabled
+        case awAvenueEnabled
         case loadBalanceEnabled
         case loadBalanceStrategy
         case rules
@@ -449,6 +465,9 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         case mitmExcludedHostnames
         case appHostMap
         case caCredentials
+        case domainRuleSetRelativePath
+        case ipRuleSetRelativePath
+        case precompiledL1RuleCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -456,6 +475,7 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         adblockEnabled = try container.decodeIfPresent(Bool.self, forKey: .adblockEnabled) ?? false
         mitmEnabled = try container.decodeIfPresent(Bool.self, forKey: .mitmEnabled) ?? false
         blockHTTPDNSEnabled = try container.decodeIfPresent(Bool.self, forKey: .blockHTTPDNSEnabled) ?? true
+        awAvenueEnabled = try container.decodeIfPresent(Bool.self, forKey: .awAvenueEnabled) ?? true
         loadBalanceEnabled = try container.decodeIfPresent(Bool.self, forKey: .loadBalanceEnabled) ?? false
         loadBalanceStrategy = try container.decodeIfPresent(AdBlockLoadBalanceStrategy.self, forKey: .loadBalanceStrategy) ?? .consistentHashing
         rules = try container.decodeIfPresent([AdBlockRuleEntry].self, forKey: .rules) ?? []
@@ -470,10 +490,20 @@ public struct ModuleRuntimeBundle: Codable, Equatable, Sendable {
         mitmExcludedHostnames = try container.decodeIfPresent([String].self, forKey: .mitmExcludedHostnames) ?? []
         appHostMap = try container.decodeIfPresent([String: String].self, forKey: .appHostMap) ?? [:]
         caCredentials = try container.decodeIfPresent(MITMCACredentials.self, forKey: .caCredentials)
+        domainRuleSetRelativePath = try container.decodeIfPresent(String.self, forKey: .domainRuleSetRelativePath)
+        ipRuleSetRelativePath = try container.decodeIfPresent(String.self, forKey: .ipRuleSetRelativePath)
+        precompiledL1RuleCount = try container.decodeIfPresent(Int.self, forKey: .precompiledL1RuleCount) ?? 0
     }
 
     public var hasL1Content: Bool {
-        adblockEnabled && (!rules.isEmpty || !hosts.isEmpty || blockHTTPDNSEnabled)
+        adblockEnabled && (
+            !rules.isEmpty
+                || !hosts.isEmpty
+                || blockHTTPDNSEnabled
+                || awAvenueEnabled
+                || domainRuleSetRelativePath != nil
+                || ipRuleSetRelativePath != nil
+        )
     }
 
     public var hasActiveMITM: Bool {
@@ -713,6 +743,242 @@ public enum AdBlockPatternUtility {
             return (host, port, isExcluded)
         }
         return (token, nil, isExcluded)
+    }
+
+    private static let ipv4PatternRegex = try? NSRegularExpression(
+        pattern: #"^(?:\d{1,3}|\*)\.(?:\d{1,3}|\*)\.(?:\d{1,3}|\*)\.(?:\d{1,3}|\*)$"#
+    )
+    private static let validMITMHostChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-*?")
+
+    /// Built-in safety deny-list for HTTPS MITM decryption:
+    /// High-bandwidth video/image/audio CDNs (whose QUIC must not be killed nor routed through single-thread NIO),
+    /// banking/payment/government domains with strict TLS certificate pinning, and Apple system infrastructure.
+    private static let neverMITMExactDomains: Set<String> = [
+        "localhost",
+    ]
+
+    private static let neverMITMSuffixes: [String] = [
+        // Video / Streaming / Audio high-bandwidth CDNs
+        "googlevideo.com",
+        "gvt1.com",
+        "gvt2.com",
+        "bilivideo.com",
+        "bilivideo.cn",
+        "bilivideo.net",
+        "acgvideo.com",
+        "akamaized.net",
+        "akamaihd.net",
+        "cdninstagram.com",
+        "fbcdn.net",
+        "twimg.com",
+        "nflxvideo.net",
+        "ttvnw.net",
+        "byteimg.com",
+        "douyinvod.com",
+        "douyincdn.com",
+        "douyucdn.cn",
+        "huyacdn.com",
+        "xhscdn.com",
+        "xhscdn.net",
+        "ksyuncdn.com",
+        "yunpan.cn",
+        "baidupcs.com",
+        "bcebos.com",
+        "music.126.net",
+        "vod.126.net",
+        "iqiyipic.com",
+        "71edge.com",
+        "mgtv.com",
+        "hitv.com",
+        // Banking, payment, government & strict TLS-pinned domains
+        "gov.cn",
+        "edu.cn",
+        "mil.cn",
+        "12306.cn",
+        "cmbchina.com",
+        "cmbimg.com",
+        "icbc.com.cn",
+        "ccb.com",
+        "abchina.com",
+        "boc.cn",
+        "bankcomm.com",
+        "psbc.com",
+        "spdb.com.cn",
+        "cib.com.cn",
+        "citicbank.com",
+        "cebbank.com",
+        "cmbc.com.cn",
+        "pingan.com",
+        "pingan.com.cn",
+        "bankofbeijing.com.cn",
+        "bankofshanghai.com",
+        "95516.com",
+        "unionpay.com",
+        "alipay.com",
+        "alipayobjects.com",
+        "tenpay.com",
+        "wechatpay.cn",
+        "paypal.com",
+        // Apple OS / iCloud / App Store pinned services
+        "apple.com",
+        "icloud.com",
+        "icloud-content.com",
+        "mzstatic.com",
+        "cdn-apple.com",
+        "aaplimg.com",
+        "apple-dns.net",
+        "push.apple.com",
+    ]
+
+    private static let neverMITMHostRegexes: [NSRegularExpression] = [
+        // Bilibili static image/avatar CDNs (`i0.hdslb.com`, `i1.hdslb.com`, `i2.hdslb.com`, `s1.hdslb.com`, `bfs.hdslb.com`)
+        #"^(?:i\d*|s\d*|bfs|archive|static)\.hdslb\.com$"#,
+        // Alibaba / Meituan / Baidu / JD / Didi pure static image CDNs
+        #"^(?:img|gw|heic|g|ae\d*|wwc)\.alicdn\.com$"#,
+        #"^(?:img|p\d*)\.meituan\.net$"#,
+        #"^(?:dss\d*|tb\d*|ss\d*|gss\d*|f\d*)\.bdstatic\.com$"#,
+        #"^img\d*\.360buyimg\.com$"#,
+        #"^img\d*\.luckincoffeecdn\.com$"#,
+        #"^img\d*\.benlailife\.com$"#,
+        #"^oimage[a-z0-9-]*\.ydstatic\.com$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    /// Validates that a parsed `[MITM] hostname` token is a syntactic domain/wildcard (rejecting IP literals,
+    /// malformed concatenations such as `.comhostname`, or tokens without a TLD dot).
+    public static func isValidMITMHostnamePattern(_ rawPattern: String) -> Bool {
+        let host = splitMITMHostAndPort(rawPattern).host
+        guard !host.isEmpty else { return false }
+        if host == "*" { return true }
+        guard host.count <= 253,
+              host.contains("."),
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains(".."),
+              host.unicodeScalars.allSatisfy({ validMITMHostChars.contains($0) })
+        else {
+            return false
+        }
+        // Reject raw IPv4 / wildcard IPv4 such as `119.29.29.*`
+        if let ipRegex = ipv4PatternRegex {
+            let range = NSRange(host.startIndex ..< host.endIndex, in: host)
+            if ipRegex.firstMatch(in: host, options: [], range: range) != nil {
+                return false
+            }
+        }
+        // Reject malformed trailing concatenations like `cupid.51job*.comhostname` or TLD with digits/wildcards
+        if let lastDot = host.lastIndex(of: ".") {
+            let tld = String(host[host.index(after: lastDot)...])
+            if tld.hasSuffix("hostname") || tld.count < 2 || tld.count > 24 {
+                return false
+            }
+            if !tld.hasPrefix("xn--") && !tld.allSatisfy({ $0.isASCII && $0.isLetter }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns true if a concrete hostname or wildcard MITM hostname pattern falls under the built-in never-MITM safety list.
+    public static func isNeverMITMHost(_ rawHostOrPattern: String) -> Bool {
+        var host = splitMITMHostAndPort(rawHostOrPattern).host
+        guard !host.isEmpty, host != "*" else { return false }
+        if host.hasPrefix("*.") {
+            host = String(host.dropFirst(2))
+        }
+        if neverMITMExactDomains.contains(host) {
+            return true
+        }
+        for suffix in neverMITMSuffixes {
+            if host == suffix || host.hasSuffix(".\(suffix)") {
+                return true
+            }
+        }
+        let probeHost = host.replacingOccurrences(of: "*", with: "0").replacingOccurrences(of: "?", with: "0")
+        let range = NSRange(probeHost.startIndex ..< probeHost.endIndex, in: probeHost)
+        for regex in neverMITMHostRegexes {
+            if regex.firstMatch(in: probeHost, options: [], range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Precompiled O(1) exact + suffix + regex matcher for MITM hostname targets so per-connection checks
+    /// never recompile `NSRegularExpression` on the hot path.
+    public struct PrecompiledMITMHostMatcher: Sendable {
+        private let matchAll: Bool
+        private let exactHosts: Set<String>
+        private let suffixes: [String]
+        private let regexes: [NSRegularExpression]
+
+        public var isEmpty: Bool {
+            !matchAll && exactHosts.isEmpty && suffixes.isEmpty && regexes.isEmpty
+        }
+
+        public init(patterns: [String]) {
+            var all = false
+            var exact = Set<String>()
+            var sfx: [String] = []
+            var seenSfx = Set<String>()
+            var rgx: [NSRegularExpression] = []
+            var seenRgx = Set<String>()
+
+            for raw in patterns {
+                let host = AdBlockPatternUtility.splitMITMHostAndPort(raw).host
+                guard !host.isEmpty else { continue }
+                if host == "*" {
+                    all = true
+                    continue
+                }
+                if !host.contains("*") && !host.contains("?") {
+                    exact.insert(host)
+                } else if host.hasPrefix("*.") {
+                    let rest = String(host.dropFirst(2))
+                    if !rest.isEmpty && !rest.contains("*") && !rest.contains("?") {
+                        if seenSfx.insert(rest).inserted {
+                            sfx.append(rest)
+                        }
+                    } else {
+                        let pat = AdBlockPatternUtility.wildcardToRegex(host)
+                        if seenRgx.insert(pat).inserted,
+                           let compiled = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive])
+                        {
+                            rgx.append(compiled)
+                        }
+                    }
+                } else {
+                    let pat = AdBlockPatternUtility.wildcardToRegex(host)
+                    if seenRgx.insert(pat).inserted,
+                       let compiled = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive])
+                    {
+                        rgx.append(compiled)
+                    }
+                }
+            }
+
+            matchAll = all
+            exactHosts = exact
+            suffixes = sfx
+            regexes = rgx
+        }
+
+        public func matches(_ normalizedLowerHost: String) -> Bool {
+            guard !normalizedLowerHost.isEmpty else { return false }
+            if matchAll { return true }
+            if exactHosts.contains(normalizedLowerHost) { return true }
+            for suffix in suffixes {
+                if normalizedLowerHost == suffix || normalizedLowerHost.hasSuffix(".\(suffix)") {
+                    return true
+                }
+            }
+            if !regexes.isEmpty {
+                let range = NSRange(normalizedLowerHost.startIndex ..< normalizedLowerHost.endIndex, in: normalizedLowerHost)
+                for regex in regexes where regex.firstMatch(in: normalizedLowerHost, options: [], range: range) != nil {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     /// Matches a concrete hostname (lowercase, no port) against a Surge/QX MITM hostname pattern.

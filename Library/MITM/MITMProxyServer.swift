@@ -2,16 +2,20 @@
     import Foundation
     import NIOCore
     import NIOHTTP1
+    import NIOHTTP2
     import NIOPosix
     import NIOSSL
+    import NIOTLS
 
-    /// In-process, single-EventLoop HTTP/HTTPS MITM proxy server for sing-box-for-apple.
+    /// In-process, single-EventLoop HTTP/1.1 + HTTP/2 (including gRPC) MITM proxy server for sing-box-for-apple.
     ///
     /// Architecture:
     /// 1. Listens on `127.0.0.1:<ephemeralPort>` accepting `HTTP CONNECT host:port` from sing-box's `__sba_mitm_out`.
     /// 2. Sniffs the first byte after `200 Connection Established`:
-    ///    - `0x16` (TLS ClientHello) + MITM target match -> dynamic leaf cert via `DynamicCertificateAuthority` + `NIOSSLServerHandler` (ALPN `http/1.1`) -> HTTP rewrite/script pipeline.
-    ///    - Plain HTTP method prefix -> HTTP rewrite/script pipeline directly.
+    ///    - `0x16` (TLS ClientHello) + MITM target match -> dynamic leaf cert via `DynamicCertificateAuthority`
+    ///      + `NIOSSLServerHandler` (ALPN `h2`, `http/1.1`) + `ApplicationProtocolNegotiationHandler`
+    ///      -> HTTP/2 multiplexed stream pipeline (with gRPC + trailers) or HTTP/1.1 rewrite/script pipeline.
+    ///    - Plain HTTP method prefix -> HTTP/1.1 rewrite/script pipeline directly.
     ///    - Non-HTTP or non-MITM host -> transparent raw TCP tunnel to upstream SOCKS5 (never breaks non-HTTP traffic).
     /// 3. Forwards upstream via sing-box's internal `__sba_mitm_upstream_in` SOCKS5 inbound (`ATYP=DOMAIN`), preserving all user sing-box routing rules with zero loops.
     /// Thread-safe runtime statistics for live MITM status reporting.
@@ -128,7 +132,7 @@
         }
     }
 
-    private final class UpstreamPortBox: @unchecked Sendable {
+    final class UpstreamPortBox: @unchecked Sendable {
         private let lock = NSLock()
         private var port: Int
 
@@ -171,6 +175,18 @@
             lock.unlock()
         }
 
+        func evictHalf() {
+            lock.lock()
+            let evictCount = lruOrder.count / 2
+            if evictCount > 0 {
+                for _ in 0 ..< evictCount {
+                    let evicted = lruOrder.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            lock.unlock()
+        }
+
         func context(for host: String, using ca: DynamicCertificateAuthority) throws -> NIOSSLContext {
             let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let now = Date()
@@ -195,8 +211,9 @@
                 certificateChain: [.certificate(leafCert), .certificate(caCert)],
                 privateKey: .privateKey(leafKey)
             )
-            // Force HTTP/1.1 ALPN so HTTP/1.1 rewrite/script pipeline handles all modern Apple apps cleanly.
-            tlsConfig.applicationProtocols = ["http/1.1"]
+            // Offer both HTTP/2 and HTTP/1.1 via ALPN so gRPC/H2-only clients (e.g. Bilibili, YouTube)
+            // and standard HTTPS clients are cleanly decrypted and routed by negotiated protocol.
+            tlsConfig.applicationProtocols = ["h2", "http/1.1"]
 
             let sslContext = try NIOSSLContext(configuration: tlsConfig)
             let expiresAt = now.addingTimeInterval(360 * 86400)
@@ -215,7 +232,7 @@
         }
     }
 
-    private final class ActiveMITMCounter: @unchecked Sendable {
+    final class ActiveMITMCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count: Int = 0
         private let limit: Int
@@ -244,7 +261,7 @@
     }
 
     /// Thread-safe temporary bypass list for hosts that repeatedly fail TLS cert validation (e.g. certificate pinning).
-    private final class TLSBypassCache: @unchecked Sendable {
+    final class TLSBypassCache: @unchecked Sendable {
         private let lock = NSLock()
         private let ttl: TimeInterval = 5 * 60
         private let alertWindow: TimeInterval = 30
@@ -318,22 +335,23 @@
         private var serverChannel: Channel?
         private let ca: DynamicCertificateAuthority
         #if os(iOS)
-            private let sslContextCache = SSLContextCache(maxEntries: 4)
-            fileprivate static let clientIdleTimeout: TimeAmount = .seconds(45)
-            fileprivate static let upstreamReadTimeout: TimeAmount = .seconds(30)
+            private let sslContextCache = SSLContextCache(maxEntries: 8)
+            static let clientIdleTimeout: TimeAmount = .seconds(45)
+            static let upstreamReadTimeout: TimeAmount = .seconds(30)
         #else
             private let sslContextCache = SSLContextCache(maxEntries: 128)
-            fileprivate static let clientIdleTimeout: TimeAmount = .seconds(120)
-            fileprivate static let upstreamReadTimeout: TimeAmount = .seconds(60)
+            static let clientIdleTimeout: TimeAmount = .seconds(120)
+            static let upstreamReadTimeout: TimeAmount = .seconds(60)
         #endif
         private let tlsBypassCache = TLSBypassCache()
         #if os(iOS)
-            private let activeMITMCounter = ActiveMITMCounter(limit: 6)
+            private let activeMITMCounter = ActiveMITMCounter(limit: 8)
         #else
             private let activeMITMCounter = ActiveMITMCounter(limit: 0)
         #endif
         private var memoryPressureSource: DispatchSourceMemoryPressure?
         private let upstreamSSLContext: NIOSSLContext
+        private let upstreamH2SSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let stats = MITMStatsCounter()
@@ -375,6 +393,9 @@
             var upstreamTLS = TLSConfiguration.makeClientConfiguration()
             upstreamTLS.applicationProtocols = ["http/1.1"]
             upstreamSSLContext = try NIOSSLContext(configuration: upstreamTLS)
+            var upstreamH2TLS = TLSConfiguration.makeClientConfiguration()
+            upstreamH2TLS.applicationProtocols = ["h2", "http/1.1"]
+            upstreamH2SSLContext = try NIOSSLContext(configuration: upstreamH2TLS)
             rewriteEngine = RewriteEngine(bundle: bundle)
             scriptRuntime = ScriptRuntime(
                 workingPath: workingPath,
@@ -395,6 +416,7 @@
             let tlsBypassCache = self.tlsBypassCache
             let activeMITMCounter = self.activeMITMCounter
             let upstreamSSLContext = self.upstreamSSLContext
+            let upstreamH2SSLContext = self.upstreamH2SSLContext
             let rewriteEngine = self.rewriteEngine
             let scriptRuntime = self.scriptRuntime
             let scriptDispatchQueue = self.scriptDispatchQueue
@@ -408,11 +430,16 @@
                     queue: DispatchQueue.global(qos: .utility)
                 )
                 source.setEventHandler { [weak source, weak sslContextCache, weak ca, weak rewriteEngine, weak scriptRuntime] in
-                    let isCritical = source?.data.contains(.critical) ?? false
-                    sslContextCache?.clear()
-                    ca?.clearCache()
-                    rewriteEngine?.clearCaches()
-                    scriptRuntime?.handleMemoryPressure(critical: isCritical)
+                    guard let data = source?.data else { return }
+                    if data.contains(.critical) {
+                        sslContextCache?.clear()
+                        ca?.clearCache()
+                        rewriteEngine?.clearCaches()
+                        scriptRuntime?.handleMemoryPressure(critical: true)
+                    } else if data.contains(.warning) {
+                        sslContextCache?.evictHalf()
+                        scriptRuntime?.handleMemoryPressure(critical: false)
+                    }
                 }
                 source.resume()
                 memoryPressureSource = source
@@ -431,6 +458,7 @@
                             tlsBypassCache: tlsBypassCache,
                             activeMITMCounter: activeMITMCounter,
                             upstreamSSLContext: upstreamSSLContext,
+                            upstreamH2SSLContext: upstreamH2SSLContext,
                             rewriteEngine: rewriteEngine,
                             scriptRuntime: scriptRuntime,
                             scriptDispatchQueue: scriptDispatchQueue,
@@ -547,6 +575,7 @@
         private let tlsBypassCache: TLSBypassCache
         private let activeMITMCounter: ActiveMITMCounter
         private let upstreamSSLContext: NIOSSLContext
+        private let upstreamH2SSLContext: NIOSSLContext
         private let rewriteEngine: RewriteEngine
         private let scriptRuntime: ScriptRuntime
         private let scriptDispatchQueue: DispatchQueue
@@ -564,6 +593,7 @@
             tlsBypassCache: TLSBypassCache,
             activeMITMCounter: ActiveMITMCounter,
             upstreamSSLContext: NIOSSLContext,
+            upstreamH2SSLContext: NIOSSLContext,
             rewriteEngine: RewriteEngine,
             scriptRuntime: ScriptRuntime,
             scriptDispatchQueue: DispatchQueue,
@@ -576,6 +606,7 @@
             self.tlsBypassCache = tlsBypassCache
             self.activeMITMCounter = activeMITMCounter
             self.upstreamSSLContext = upstreamSSLContext
+            self.upstreamH2SSLContext = upstreamH2SSLContext
             self.rewriteEngine = rewriteEngine
             self.scriptRuntime = scriptRuntime
             self.scriptDispatchQueue = scriptDispatchQueue
@@ -707,11 +738,9 @@
 
             // sing-box dials __sba_mitm_out with the resolved IP in HTTP CONNECT; extract real domain from TLS SNI / HTTP Host.
             let effectiveHost: String
-            var isHTTP2Only = false
             if firstByte == 0x16 {
                 let hello = extractTLSClientHelloInfo(from: workingChunk)
                 effectiveHost = hello.sni ?? host
-                isHTTP2Only = !hello.alpnProtocols.isEmpty && !hello.alpnProtocols.contains("http/1.1")
             } else if looksLikePlainHTTP(workingChunk) {
                 effectiveHost = extractHTTPHost(from: workingChunk) ?? host
             } else {
@@ -720,13 +749,10 @@
 
             let targetMatched = rewriteEngine.isMITMTarget(host: effectiveHost)
             let tlsPinBypassed = tlsBypassCache.shouldBypass(effectiveHost)
-            if isHTTP2Only && targetMatched {
-                stats.recordHostDiagnostic(host: effectiveHost, status: "h2Bypass")
-                logHandler?("(mitm) bypassing HTTP/2-only (gRPC) host \(effectiveHost) via raw tunnel")
-            } else if tlsPinBypassed && targetMatched {
+            if tlsPinBypassed && targetMatched {
                 stats.recordHostDiagnostic(host: effectiveHost, status: "tlsPinBypass")
             }
-            let shouldMITM = targetMatched && !isHTTP2Only && !tlsPinBypassed
+            let shouldMITM = targetMatched && !tlsPinBypassed
 
             // TLS ClientHello starts with record content-type 0x16
             if firstByte == 0x16, shouldMITM {
@@ -734,27 +760,78 @@
                     do {
                         let sslContext = try sslContextCache.context(for: effectiveHost, using: ca)
                         let sslHandler = NIOSSLServerHandler(context: sslContext)
-
-                        let exchangeHandler = MITMHTTPExchangeHandler(
+                        let tlsGuard = MITMTLSConnectionGuardHandler(
                             targetHost: effectiveHost,
-                            targetPort: port,
-                            isTLS: true,
                             tlsBypassCache: tlsBypassCache,
                             activeMITMCounter: activeMITMCounter,
-                            upstreamSSLContext: upstreamSSLContext,
-                            rewriteEngine: rewriteEngine,
-                            scriptRuntime: scriptRuntime,
-                            scriptDispatchQueue: scriptDispatchQueue,
                             stats: stats,
-                            upstreamPortBox: upstreamPortBox,
                             logHandler: logHandler
                         )
 
+                        let tlsBypassCache = self.tlsBypassCache
+                        let upstreamSSLContext = self.upstreamSSLContext
+                        let upstreamH2SSLContext = self.upstreamH2SSLContext
+                        let rewriteEngine = self.rewriteEngine
+                        let scriptRuntime = self.scriptRuntime
+                        let scriptDispatchQueue = self.scriptDispatchQueue
+                        let stats = self.stats
+                        let upstreamPortBox = self.upstreamPortBox
+                        let logHandler = self.logHandler
+
+                        let alpnHandler = ApplicationProtocolNegotiationHandler { result, channel in
+                            switch result {
+                            case .negotiated("h2"):
+                                return configureMITMHTTP2ServerPipeline(
+                                    on: channel,
+                                    targetHost: effectiveHost,
+                                    targetPort: port,
+                                    tlsGuard: tlsGuard,
+                                    upstreamH2SSLContext: upstreamH2SSLContext,
+                                    upstreamH1SSLContext: upstreamSSLContext,
+                                    rewriteEngine: rewriteEngine,
+                                    scriptRuntime: scriptRuntime,
+                                    scriptDispatchQueue: scriptDispatchQueue,
+                                    stats: stats,
+                                    upstreamPortBox: upstreamPortBox,
+                                    logHandler: logHandler
+                                )
+
+                            case .negotiated("http/1.1"), .fallback:
+                                let exchangeHandler = MITMHTTPExchangeHandler(
+                                    targetHost: effectiveHost,
+                                    targetPort: port,
+                                    isTLS: true,
+                                    tlsGuard: tlsGuard,
+                                    tlsBypassCache: tlsBypassCache,
+                                    activeMITMCounter: nil,
+                                    upstreamSSLContext: upstreamSSLContext,
+                                    rewriteEngine: rewriteEngine,
+                                    scriptRuntime: scriptRuntime,
+                                    scriptDispatchQueue: scriptDispatchQueue,
+                                    stats: stats,
+                                    upstreamPortBox: upstreamPortBox,
+                                    logHandler: logHandler
+                                )
+                                do {
+                                    try channel.pipeline.syncOperations.addHandlers([
+                                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
+                                        HTTPResponseEncoder(),
+                                        exchangeHandler,
+                                    ])
+                                    return channel.eventLoop.makeSucceededFuture(())
+                                } catch {
+                                    return channel.eventLoop.makeFailedFuture(error)
+                                }
+
+                            case .negotiated:
+                                return channel.close()
+                            }
+                        }
+
                         try pipeline.syncOperations.addHandlers([
                             sslHandler,
-                            ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-                            HTTPResponseEncoder(),
-                            exchangeHandler,
+                            tlsGuard,
+                            alpnHandler,
                         ])
                         context.fireChannelRead(wrapInboundOut(workingChunk))
                         _ = pipeline.removeHandler(self)
@@ -774,6 +851,7 @@
                     targetHost: effectiveHost,
                     targetPort: port,
                     isTLS: false,
+                    tlsGuard: nil,
                     tlsBypassCache: tlsBypassCache,
                     activeMITMCounter: nil,
                     upstreamSSLContext: upstreamSSLContext,
@@ -924,6 +1002,7 @@
         private let targetHost: String
         private let targetPort: Int
         private let isTLS: Bool
+        private weak var tlsGuard: MITMTLSConnectionGuardHandler?
         private let tlsBypassCache: TLSBypassCache
         private let activeMITMCounter: ActiveMITMCounter?
         private let upstreamSSLContext: NIOSSLContext
@@ -950,6 +1029,7 @@
             targetHost: String,
             targetPort: Int,
             isTLS: Bool,
+            tlsGuard: MITMTLSConnectionGuardHandler?,
             tlsBypassCache: TLSBypassCache,
             activeMITMCounter: ActiveMITMCounter?,
             upstreamSSLContext: NIOSSLContext,
@@ -963,6 +1043,7 @@
             self.targetHost = targetHost
             self.targetPort = targetPort
             self.isTLS = isTLS
+            self.tlsGuard = tlsGuard
             self.tlsBypassCache = tlsBypassCache
             self.activeMITMCounter = activeMITMCounter
             self.upstreamSSLContext = upstreamSSLContext
@@ -989,7 +1070,11 @@
             switch part {
             case let .head(head):
                 if isTLS && !didReceiveAnyHTTPRequest {
-                    tlsBypassCache.recordSuccess(for: targetHost)
+                    if let tlsGuard {
+                        tlsGuard.markApplicationRequestReceived()
+                    } else {
+                        tlsBypassCache.recordSuccess(for: targetHost)
+                    }
                 }
                 didReceiveAnyHTTPRequest = true
                 currentHead = head
@@ -1102,9 +1187,17 @@
         }
 
         private func recordTLSHandshakeFailureIfNeeded(error: Error) {
-            guard isTLS, !didReceiveAnyHTTPRequest, !recordedTLSFailure else { return }
-            guard error is NIOSSLError else { return }
-            let desc = String(describing: error).lowercased()
+            guard tlsGuard == nil, isTLS, !didReceiveAnyHTTPRequest, !recordedTLSFailure else { return }
+            guard case let NIOSSLError.handshakeFailed(.sslError(stack)) = error,
+                  !stack.contains(.eofDuringHandshake),
+                  !stack.contains(.eofDuringAdditionalCertficiateChainValidation)
+            else {
+                return
+            }
+            let desc = String(describing: stack).lowercased()
+            if desc.contains("close_notify") || desc.contains("user_canceled") {
+                return
+            }
             guard desc.contains("unknown_ca")
                 || desc.contains("bad_certificate")
                 || desc.contains("certificate_unknown")
@@ -1779,7 +1872,7 @@
 
     // MARK: - SOCKS5 Client Handshake (ATYP=DOMAIN -> Sing-box Internal Upstream Inbound)
 
-    private final class SOCKS5ClientHandshakeHandler: ChannelInboundHandler, RemovableChannelHandler {
+    final class SOCKS5ClientHandshakeHandler: ChannelInboundHandler, RemovableChannelHandler {
         typealias InboundIn = ByteBuffer
         typealias OutboundOut = ByteBuffer
 

@@ -765,20 +765,45 @@ public enum SurgeModuleParser {
             }
 
             if valStart < end && input[valStart] == "\"" {
-                // Quoted value
+                // Quoted value (note: Surge modules often embed unescaped JSON inside outer quotes, e.g.
+                // `argument="{"captionLang":"off","blockUpload":true}"`, so only treat `"` as closing quote
+                // when followed by whitespace/comma + `<knownKey>=` or end-of-string!).
                 var cursor = input.index(after: valStart)
                 var valueChars = ""
                 while cursor < end {
                     let ch = input[cursor]
                     if ch == "\\", input.index(after: cursor) < end {
                         let next = input.index(after: cursor)
-                        valueChars.append(input[next])
-                        cursor = input.index(after: next)
-                        continue
+                        if input[next] == "\"" || input[next] == "\\" {
+                            valueChars.append(input[next])
+                            cursor = input.index(after: next)
+                            continue
+                        }
                     }
                     if ch == "\"" {
-                        cursor = input.index(after: cursor)
-                        break
+                        var look = input.index(after: cursor)
+                        while look < end && (input[look] == " " || input[look] == "\t") {
+                            look = input.index(after: look)
+                        }
+                        var isClosingQuote = (look == end)
+                        if !isClosingQuote && input[look] == "," {
+                            var afterComma = input.index(after: look)
+                            while afterComma < end && (input[afterComma] == " " || input[afterComma] == "\t") {
+                                afterComma = input.index(after: afterComma)
+                            }
+                            if afterComma == end {
+                                isClosingQuote = true
+                            } else if let nextEq = input[afterComma ..< end].firstIndex(of: "=") {
+                                let candidateKey = input[afterComma ..< nextEq].trimmingCharacters(in: .whitespaces).lowercased()
+                                if knownKeys.contains(candidateKey) {
+                                    isClosingQuote = true
+                                }
+                            }
+                        }
+                        if isClosingQuote {
+                            cursor = input.index(after: cursor)
+                            break
+                        }
                     }
                     valueChars.append(ch)
                     cursor = input.index(after: cursor)
@@ -830,15 +855,36 @@ public enum SurgeModuleParser {
         }
 
         for rawToken in rawList.split(separator: ",") {
-            let token = rawToken.trimmingCharacters(in: .whitespaces)
+            var token = rawToken.trimmingCharacters(in: .whitespaces)
+            for directive in ["%APPEND%", "%INSERT%", "%append%", "%insert%"] {
+                if token.hasPrefix(directive) {
+                    token = String(token.dropFirst(directive.count)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            // Strip accidental concatenated `hostname...` suffix from merged community modules (e.g. `cupid.51job*.comhostname`)
+            if let badRange = token.range(of: "hostname", options: [.caseInsensitive]),
+               badRange.lowerBound > token.startIndex
+            {
+                token = String(token[..<badRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
             guard !token.isEmpty else { continue }
             if token.hasPrefix("-") {
                 let excluded = String(token.dropFirst()).trimmingCharacters(in: .whitespaces).lowercased()
-                if !excluded.isEmpty && !result.mitmExcludedHostnames.contains(excluded) {
+                if !excluded.isEmpty,
+                   AdBlockPatternUtility.isValidMITMHostnamePattern(excluded),
+                   !result.mitmExcludedHostnames.contains(excluded)
+                {
                     result.mitmExcludedHostnames.append(excluded)
                 }
             } else {
                 let normalized = token.lowercased()
+                guard AdBlockPatternUtility.isValidMITMHostnamePattern(normalized) else {
+                    result.warnings.append("Ignored invalid MITM hostname pattern: \(token)")
+                    continue
+                }
+                guard !AdBlockPatternUtility.isNeverMITMHost(normalized) else {
+                    continue
+                }
                 if !result.mitmHostnames.contains(normalized) {
                     result.mitmHostnames.append(normalized)
                 }

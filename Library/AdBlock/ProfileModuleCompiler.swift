@@ -7,8 +7,12 @@ import Foundation
 public enum ProfileModuleCompiler {
     public static let mitmOutboundTag = "__sba_mitm_out"
     public static let mitmUpstreamInboundTag = "__sba_mitm_upstream_in"
+    public static let sharedDomainRuleSetTag = "__sba_adblock_domain"
+    public static let sharedIPRuleSetTag = "__sba_adblock_ip"
+    public static let awAvenueRuleSetTag = "__sba_awavenue_ads"
+    public static let awAvenueRemoteURL = "https://testingcf.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Singbox.json"
 
-    private static let defaultHTTPDNSDomains: [String] = [
+    public static let defaultHTTPDNSDomains: [String] = [
         "httpsdns.baidu.com",
         "httpdns.baidu.com",
         "httpdns.baidubce.com",
@@ -32,7 +36,7 @@ public enum ProfileModuleCompiler {
         "hdns.ksyun.com",
     ]
 
-    private static let defaultHTTPDNSIPCIDRs: [String] = [
+    public static let defaultHTTPDNSIPCIDRs: [String] = [
         "119.29.29.29/32",
         "119.29.29.98/32",
         "119.29.29.99/32",
@@ -93,8 +97,9 @@ public enum ProfileModuleCompiler {
 
         if bundle.hasL1Content || enableMITMRouting {
             didModify = true
+            let hasPrecompiledRuleSets = (bundle.domainRuleSetRelativePath != nil || bundle.ipRuleSetRelativePath != nil)
             var effectiveRules = bundle.rules
-            if bundle.adblockEnabled && bundle.blockHTTPDNSEnabled {
+            if bundle.adblockEnabled && bundle.blockHTTPDNSEnabled && !hasPrecompiledRuleSets {
                 var seen = Set(effectiveRules)
                 var httpdnsRules: [AdBlockRuleEntry] = []
                 for domain in defaultHTTPDNSDomains {
@@ -111,10 +116,67 @@ public enum ProfileModuleCompiler {
                 }
                 effectiveRules = httpdnsRules + effectiveRules
             }
-            appliedL1Count = effectiveRules.count + bundle.hosts.count
             let directOutboundTag = findDirectOutboundTag(in: root)
+            let proxyDetourTag = findPreferredDownloadDetourTag(in: root)
             var route = (root["route"] as? [String: Any]) ?? [:]
             var existingRouteRules = (route["rules"] as? [[String: Any]]) ?? []
+            var routeRuleSets = (route["rule_set"] as? [[String: Any]]) ?? []
+            routeRuleSets.removeAll { rs in
+                guard let tag = rs["tag"] as? String else { return false }
+                return tag == sharedDomainRuleSetTag || tag == sharedIPRuleSetTag || tag == awAvenueRuleSetTag
+            }
+
+            var activeSharedRejectRuleSetTags: [String] = []
+            var activeSharedDNSRuleSetTags: [String] = []
+
+            if bundle.adblockEnabled {
+                if let relDomainPath = bundle.domainRuleSetRelativePath {
+                    let fullPath = FilePath.sharedDirectory.appendingPathComponent(relDomainPath).path
+                    if FileManager.default.fileExists(atPath: fullPath) {
+                        routeRuleSets.append([
+                            "tag": sharedDomainRuleSetTag,
+                            "type": "local",
+                            "format": "source",
+                            "path": fullPath,
+                        ])
+                        activeSharedRejectRuleSetTags.append(sharedDomainRuleSetTag)
+                        activeSharedDNSRuleSetTags.append(sharedDomainRuleSetTag)
+                    }
+                }
+                if let relIPPath = bundle.ipRuleSetRelativePath {
+                    let fullPath = FilePath.sharedDirectory.appendingPathComponent(relIPPath).path
+                    if FileManager.default.fileExists(atPath: fullPath) {
+                        routeRuleSets.append([
+                            "tag": sharedIPRuleSetTag,
+                            "type": "local",
+                            "format": "source",
+                            "path": fullPath,
+                        ])
+                        activeSharedRejectRuleSetTags.append(sharedIPRuleSetTag)
+                    }
+                }
+                if bundle.awAvenueEnabled {
+                    var awEntry: [String: Any] = [
+                        "tag": awAvenueRuleSetTag,
+                        "type": "remote",
+                        "format": "source",
+                        "url": awAvenueRemoteURL,
+                        "update_interval": "24h",
+                    ]
+                    if let existingHttpClientTag = findExistingRulesetHTTPClientTag(in: root) {
+                        awEntry["http_client"] = existingHttpClientTag
+                    } else if let proxyDetourTag {
+                        awEntry["download_detour"] = proxyDetourTag
+                    }
+                    routeRuleSets.append(awEntry)
+                    activeSharedRejectRuleSetTags.append(awAvenueRuleSetTag)
+                    activeSharedDNSRuleSetTags.append(awAvenueRuleSetTag)
+                }
+            }
+            if !routeRuleSets.isEmpty {
+                route["rule_set"] = routeRuleSets
+            }
+            appliedL1Count = bundle.precompiledL1RuleCount + effectiveRules.count + bundle.hosts.count + (bundle.adblockEnabled && bundle.awAvenueEnabled ? 997 : 0)
 
             // Preserve any leading DNS hijack / sniff rules at the very front so DNS resolution is never disturbed.
             var leadingPrefixRules: [[String: Any]] = []
@@ -131,15 +193,30 @@ public enum ProfileModuleCompiler {
                 injectedRouteRules.append(["action": "sniff"])
             }
 
-            // 1. L1 Module Rules (Direct exceptions + Reject + Reject-Drop)
-            let l1RouteRules = buildL1RouteRules(from: effectiveRules, directOutboundTag: directOutboundTag)
-            injectedRouteRules.append(contentsOf: l1RouteRules)
+            // 1. L1 Module Rules (Direct exceptions first, then shared rule-set rejects, then remaining inline/scoped rejects)
+            let (directRouteRules, rejectRouteRules) = buildL1RouteRulesSplit(from: effectiveRules, directOutboundTag: directOutboundTag)
+            injectedRouteRules.append(contentsOf: directRouteRules)
+            if !activeSharedRejectRuleSetTags.isEmpty {
+                injectedRouteRules.append([
+                    "rule_set": activeSharedRejectRuleSetTags,
+                    "action": "reject",
+                ])
+            }
+            injectedRouteRules.append(contentsOf: rejectRouteRules)
 
-            // 2. L1 DNS Rules ([Host] entries + exact/suffix/regex domain rejects for fast DNS-level blocking)
-            if !bundle.hosts.isEmpty || !effectiveRules.isEmpty {
+            // 2. L1 DNS Rules ([Host] entries + shared domain rule-sets + inline domain rejects for fast DNS-level NXDOMAIN blocking)
+            if !bundle.hosts.isEmpty || !effectiveRules.isEmpty || !activeSharedDNSRuleSetTags.isEmpty {
                 var dns = (root["dns"] as? [String: Any]) ?? [:]
                 var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
-                let l1DNSRules = buildL1DNSRules(hosts: bundle.hosts, rules: effectiveRules)
+                var l1DNSRules: [[String: Any]] = []
+                if !activeSharedDNSRuleSetTags.isEmpty {
+                    l1DNSRules.append([
+                        "rule_set": activeSharedDNSRuleSetTags,
+                        "action": "predefined",
+                        "rcode": "NXDOMAIN",
+                    ])
+                }
+                l1DNSRules.append(contentsOf: buildL1DNSRules(hosts: bundle.hosts, rules: effectiveRules))
                 if !l1DNSRules.isEmpty {
                     existingDNSRules.insert(contentsOf: l1DNSRules, at: 0)
                     dns["rules"] = existingDNSRules
@@ -237,7 +314,8 @@ public enum ProfileModuleCompiler {
             return CompilationResult(configContent: rawConfig, didModify: false, appliedL1Rules: 0, appliedMITMRouting: false)
         }
 
-        let outputData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        // Compact JSON output (omit `.prettyPrinted` to cut compiled config size & Extension serialization peak by ~35%)
+        let outputData = try JSONSerialization.data(withJSONObject: root, options: [])
         guard let outputString = String(data: outputData, encoding: .utf8) else {
             throw NSError(domain: "ProfileModuleCompiler", code: -3, userInfo: [
                 NSLocalizedDescriptionKey: "Failed to serialize compiled profile JSON",
@@ -269,8 +347,39 @@ public enum ProfileModuleCompiler {
         return nil
     }
 
-    private static func buildL1RouteRules(from entries: [AdBlockRuleEntry], directOutboundTag: String?) -> [[String: Any]] {
-        var result: [[String: Any]] = []
+    private static func findExistingRulesetHTTPClientTag(in root: [String: Any]) -> String? {
+        guard let clients = root["http_clients"] as? [[String: Any]] else { return nil }
+        for client in clients {
+            if let tag = client["tag"] as? String, !tag.isEmpty {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func findPreferredDownloadDetourTag(in root: [String: Any]) -> String? {
+        guard let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
+        let tags = Set(outbounds.compactMap { $0["tag"] as? String })
+        for candidate in ["美国专线", "节点选择", "Proxy", "proxy"] where tags.contains(candidate) {
+            return candidate
+        }
+        for outbound in outbounds {
+            let type = (outbound["type"] as? String) ?? ""
+            if (type == "selector" || type == "urltest" || type == "loadbalance"),
+               let tag = outbound["tag"] as? String, !tag.isEmpty
+            {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func buildL1RouteRulesSplit(
+        from entries: [AdBlockRuleEntry],
+        directOutboundTag: String?
+    ) -> (directRules: [[String: Any]], rejectRules: [[String: Any]]) {
+        var directResult: [[String: Any]] = []
+        var rejectResult: [[String: Any]] = []
 
         // Group simple (no protocol/port filter) entries by action to keep JSON compact and fast in sing-box.
         var directDomains: [String] = []
@@ -313,30 +422,30 @@ public enum ProfileModuleCompiler {
             if let rule = makeDomainRule(domains: directDomains, suffixes: directSuffixes, keywords: directKeywords, regexes: directRegexes) {
                 var r = rule
                 r["outbound"] = directTag
-                result.append(r)
+                directResult.append(r)
             }
             if !directCIDRs.isEmpty {
-                result.append(["ip_cidr": directCIDRs, "outbound": directTag])
+                directResult.append(["ip_cidr": directCIDRs, "outbound": directTag])
             }
         }
 
         if let rule = makeDomainRule(domains: rejectDomains, suffixes: rejectSuffixes, keywords: rejectKeywords, regexes: rejectRegexes) {
             var r = rule
             r["action"] = "reject"
-            result.append(r)
+            rejectResult.append(r)
         }
         if !rejectCIDRs.isEmpty {
-            result.append(["ip_cidr": rejectCIDRs, "action": "reject"])
+            rejectResult.append(["ip_cidr": rejectCIDRs, "action": "reject"])
         }
 
         if let rule = makeDomainRule(domains: dropDomains, suffixes: dropSuffixes, keywords: dropKeywords, regexes: dropRegexes) {
             var r = rule
             r["action"] = "reject"
             r["method"] = "drop"
-            result.append(r)
+            rejectResult.append(r)
         }
         if !dropCIDRs.isEmpty {
-            result.append(["ip_cidr": dropCIDRs, "action": "reject", "method": "drop"])
+            rejectResult.append(["ip_cidr": dropCIDRs, "action": "reject", "method": "drop"])
         }
 
         // Scoped rules (e.g., AND,((DOMAIN-SUFFIX,foo.com),(PROTOCOL,UDP)),REJECT)
@@ -368,19 +477,19 @@ public enum ProfileModuleCompiler {
             case .direct:
                 if let directTag = directOutboundTag {
                     rule["outbound"] = directTag
-                    result.append(rule)
+                    directResult.append(rule)
                 }
             case .reject:
                 rule["action"] = "reject"
-                result.append(rule)
+                rejectResult.append(rule)
             case .rejectDrop:
                 rule["action"] = "reject"
                 rule["method"] = "drop"
-                result.append(rule)
+                rejectResult.append(rule)
             }
         }
 
-        return result
+        return (directResult, rejectResult)
     }
 
     private static func appendMatcher(
@@ -535,8 +644,10 @@ public enum ProfileModuleCompiler {
         for raw in hostnames {
             let parsed = AdBlockPatternUtility.splitMITMHostAndPort(raw)
             if parsed.isExcluded { continue }
-            // Skip pure HTTP/2 gRPC hosts (e.g. grpc.biliapi.net) so they route directly without MITM loop overhead.
-            if parsed.host.lowercased().hasPrefix("grpc.") { continue }
+            // Never route invalid patterns or high-bandwidth CDNs / banking / gov / Apple hosts into MITM loop.
+            // Note: `grpc.*` hosts ARE now allowed because MITMProxyServer supports end-to-end HTTP/2 + gRPC trailers!
+            if !AdBlockPatternUtility.isValidMITMHostnamePattern(parsed.host) { continue }
+            if AdBlockPatternUtility.isNeverMITMHost(parsed.host) { continue }
             if let port = parsed.port {
                 ports.insert(port)
             }

@@ -40,6 +40,8 @@
 		3AF8A0222FF20001000A0001 /* NIOPosix in Frameworks */ = {isa = PBXBuildFile; productRef = 3AF8A0122FF20001000A0001 /* NIOPosix */; };
 		3AF8A0232FF20001000A0001 /* NIOHTTP1 in Frameworks */ = {isa = PBXBuildFile; productRef = 3AF8A0132FF20001000A0001 /* NIOHTTP1 */; };
 		3AF8A0242FF20001000A0001 /* NIOSSL in Frameworks */ = {isa = PBXBuildFile; productRef = 3AF8A0142FF20001000A0001 /* NIOSSL */; };
+		3AF8A0252FF20001000A0001 /* NIOHTTP2 in Frameworks */ = {isa = PBXBuildFile; productRef = 3AF8A0152FF20001000A0001 /* NIOHTTP2 */; };
+		3AF8A0262FF20001000A0001 /* NIOTLS in Frameworks */ = {isa = PBXBuildFile; productRef = 3AF8A0162FF20001000A0001 /* NIOTLS */; };
 		3ACE5E032EE1A91300644196 /* CodeEditSourceEditor in Frameworks */ = {isa = PBXBuildFile; productRef = 3ACE5E022EE1A91200644196 /* CodeEditSourceEditor */; };
 		3AD0F1002FD1000100000001 /* LegacyBinaryCodable in Frameworks */ = {isa = PBXBuildFile; productRef = 3AD0F1012FD1000100000002 /* LegacyBinaryCodable */; };
 		3AE1719A2A8128DD00393060 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3AF342B12A4AA520002B34AC /* NetworkExtension.framework */; };
@@ -915,6 +917,8 @@
 				3AF8A0222FF20001000A0001 /* NIOPosix in Frameworks */,
 				3AF8A0232FF20001000A0001 /* NIOHTTP1 in Frameworks */,
 				3AF8A0242FF20001000A0001 /* NIOSSL in Frameworks */,
+				3AF8A0252FF20001000A0001 /* NIOHTTP2 in Frameworks */,
+				3AF8A0262FF20001000A0001 /* NIOTLS in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1445,6 +1449,8 @@
 				3AF8A0122FF20001000A0001 /* NIOPosix */,
 				3AF8A0132FF20001000A0001 /* NIOHTTP1 */,
 				3AF8A0142FF20001000A0001 /* NIOSSL */,
+				3AF8A0152FF20001000A0001 /* NIOHTTP2 */,
+				3AF8A0162FF20001000A0001 /* NIOTLS */,
 			);
 			productName = Library;
 			productReference = 3AEC211D2A459B4700A63465 /* Library.framework */;
@@ -1691,6 +1697,7 @@
 				3AC89DD32FCD9E3B002A14E8 /* XCRemoteSwiftPackageReference "DeviceKit" */,
 				3AF8A0012FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio" */,
 				3AF8A0022FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio-ssl" */,
+				3AF8A0032FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio-http2" */,
 			);
 			productRefGroup = 3AEC20C72A45991900A63465 /* Products */;
 			projectDirPath = "";
@@ -4153,6 +4160,14 @@
 				minimumVersion = 2.27.0;
 			};
 		};
+		3AF8A0032FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio-http2" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio-http2.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.30.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -4215,6 +4230,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 3AF8A0022FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio-ssl" */;
 			productName = NIOSSL;
+		};
+		3AF8A0152FF20001000A0001 /* NIOHTTP2 */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3AF8A0032FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio-http2" */;
+			productName = NIOHTTP2;
+		};
+		3AF8A0162FF20001000A0001 /* NIOTLS */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3AF8A0012FF20001000A0001 /* XCRemoteSwiftPackageReference "swift-nio" */;
+			productName = NIOTLS;
 		};
 		3ACE5E022EE1A91200644196 /* CodeEditSourceEditor */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -36,6 +36,52 @@ public struct ImportModuleView: View {
     @State private var showFileImporter = false
     @State private var alert: AlertState?
 
+    private struct CuratedPreset: Identifiable {
+        let id: String
+        let name: String
+        let subtitle: String
+        let url: String
+    }
+
+    private static let curatedPresets: [CuratedPreset] = [
+        CuratedPreset(
+            id: "bilibili-app2smile",
+            name: "Bilibili 去广告 (app2smile)",
+            subtitle: "开屏 / 推荐流 / 动态 / 视频页 Protobuf + JSON (HTTP/2)",
+            url: "https://raw.githubusercontent.com/app2smile/rules/master/module/bilibili.sgmodule"
+        ),
+        CuratedPreset(
+            id: "bilibili-maasea",
+            name: "Bilibili Helper (Maasea)",
+            subtitle: "去除互动弹幕 / 青少年弹窗 / 广告 / 禁用 PCDN (HTTP/2)",
+            url: "https://raw.githubusercontent.com/Maasea/sgmodule/master/Bilibili.Helper.sgmodule"
+        ),
+        CuratedPreset(
+            id: "youtube-maasea",
+            name: "YouTube Enhance (Maasea)",
+            subtitle: "YouTube & YouTube Music Protobuf 去广告 + 后台播放 (HTTP/2)",
+            url: "https://raw.githubusercontent.com/Maasea/sgmodule/master/YouTube.Enhance.sgmodule"
+        ),
+        CuratedPreset(
+            id: "zhihu-app2smile",
+            name: "知乎 去广告 (app2smile)",
+            subtitle: "开屏 / 推荐流 / 回答底部广告清理",
+            url: "https://raw.githubusercontent.com/app2smile/rules/master/module/zhihu.sgmodule"
+        ),
+        CuratedPreset(
+            id: "tieba-app2smile",
+            name: "百度贴吧 去广告 (app2smile)",
+            subtitle: "开屏 / 帖子列表与详情页广告清理",
+            url: "https://raw.githubusercontent.com/app2smile/rules/master/module/tieba.sgmodule"
+        ),
+        CuratedPreset(
+            id: "qqnews-app2smile",
+            name: "腾讯新闻 去广告 (app2smile)",
+            subtitle: "开屏 / 信息流广告清理",
+            url: "https://raw.githubusercontent.com/app2smile/rules/master/module/qqnews.sgmodule"
+        ),
+    ]
+
     public init(onImported: @escaping () -> Void) {
         self.onImported = onImported
     }
@@ -84,6 +130,29 @@ public struct ImportModuleView: View {
                     Text("Module URL")
                 } footer: {
                     Text("Supports Surge (.sgmodule / .module) URLs. Referenced JS scripts will be cached automatically.")
+                }
+
+                Section {
+                    ForEach(Self.curatedPresets) { preset in
+                        Button {
+                            name = preset.name
+                            urlString = preset.url
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(preset.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                } header: {
+                    Text("Recommended Per-App Modules")
+                } footer: {
+                    Text("Prefer lightweight per-app HTTP/2 modules over mega all-in-one bundles.")
                 }
             } else {
                 Section {

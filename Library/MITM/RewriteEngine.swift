@@ -214,8 +214,8 @@
             let rule: AdBlockScriptRule
         }
 
-        private let mitmHostnames: [String]
-        private let mitmExcludedHostnames: [String]
+        private let mitmTargetMatcher: AdBlockPatternUtility.PrecompiledMITMHostMatcher
+        private let mitmExcludedMatcher: AdBlockPatternUtility.PrecompiledMITMHostMatcher
         private let appHostMap: [String: String]
         private let bundledScriptSources: [String: String]
         private let scriptSourceLock = NSLock()
@@ -231,14 +231,74 @@
         private let responseScripts: [CompiledScript]
         private let maxBodyBytes: Int
 
+        private struct HostRuleIndex<Element> {
+            let byHost: [String: [Element]]
+            let wildcard: [Element]
+
+            init(_ items: [Element], hostHintOf: (Element) -> String?) {
+                var map: [String: [Element]] = [:]
+                var anyHost: [Element] = []
+                for item in items {
+                    if let hint = hostHintOf(item) {
+                        map[hint, default: []].append(item)
+                    } else {
+                        anyHost.append(item)
+                    }
+                }
+                byHost = map
+                wildcard = anyHost
+            }
+
+            func candidates(forHost host: String?) -> [Element] {
+                guard let host, let specific = byHost[host] else {
+                    return wildcard
+                }
+                return wildcard.isEmpty ? specific : (specific + wildcard)
+            }
+        }
+
+        private let urlRewriteIndex: HostRuleIndex<CompiledURLRewrite>
+        private let reqHeaderIndex: HostRuleIndex<CompiledHeaderRewrite>
+        private let resHeaderIndex: HostRuleIndex<CompiledHeaderRewrite>
+        private let reqBodyIndex: HostRuleIndex<CompiledBodyRewrite>
+        private let resBodyIndex: HostRuleIndex<CompiledBodyRewrite>
+        private let mapLocalIndex: HostRuleIndex<CompiledMapLocal>
+        private let reqScriptIndex: HostRuleIndex<CompiledScript>
+        private let resScriptIndex: HostRuleIndex<CompiledScript>
+        private let knownExactRuleHosts: Set<String>
+
+        private static let fallbackAppKeywords: [(String, String)] = [
+            ("bilibili", "哔哩哔哩"), ("biliapi", "哔哩哔哩"), ("hdslb.com", "哔哩哔哩"),
+            ("tieba", "百度贴吧"),
+            ("cainiao", "菜鸟"),
+            ("taobao", "淘宝 / 阿里"), ("alicdn", "淘宝 / 阿里"), ("mmstat", "淘宝 / 阿里"), ("tanx.com", "淘宝 / 阿里"),
+            ("jd.com", "京东"), ("360buy", "京东"),
+            ("xiaohongshu", "小红书"), ("xhscdn", "小红书"),
+            ("weibo", "微博"),
+            ("zhihu", "知乎"),
+            ("pangolin", "抖音 / 穿山甲"), ("pangle", "抖音 / 穿山甲"), ("snssdk", "抖音 / 穿山甲"), ("douyin", "抖音 / 穿山甲"), ("zijieapi", "字节跳动"),
+            ("gdt.qq.com", "腾讯广告"), ("e.qq.com", "腾讯广告"),
+            ("qq.com", "腾讯 / QQ"), ("weixin", "微信"), ("wechat", "微信"),
+            ("baidu.com", "百度"), ("pos.baidu.com", "百度广告"),
+            ("meituan", "美团"), ("dianping", "大众点评"),
+            ("amap.com", "高德地图"),
+            ("pocketuni.net", "PU口袋校园"),
+            ("12306.cn", "铁路 12306"),
+            ("youtube", "YouTube"), ("googlevideo", "YouTube"),
+            ("doubleclick", "Google Ads"), ("googlesyndication", "Google Ads"),
+        ]
+
         public init(bundle: ModuleRuntimeBundle, maxBodyBytes: Int? = nil) {
             #if os(iOS)
                 self.maxBodyBytes = maxBodyBytes ?? (512 * 1024)
             #else
                 self.maxBodyBytes = maxBodyBytes ?? (16 * 1024 * 1024)
             #endif
-            mitmHostnames = bundle.mitmHostnames
-            mitmExcludedHostnames = bundle.mitmExcludedHostnames
+            let safeTargets = bundle.mitmHostnames.filter {
+                AdBlockPatternUtility.isValidMITMHostnamePattern($0) && !AdBlockPatternUtility.isNeverMITMHost($0)
+            }
+            mitmTargetMatcher = AdBlockPatternUtility.PrecompiledMITMHostMatcher(patterns: safeTargets)
+            mitmExcludedMatcher = AdBlockPatternUtility.PrecompiledMITMHostMatcher(patterns: bundle.mitmExcludedHostnames)
             appHostMap = bundle.appHostMap
             bundledScriptSources = bundle.scriptSources
 
@@ -314,6 +374,26 @@
             }
             requestScripts = reqScripts
             responseScripts = resScripts
+
+            urlRewriteIndex = HostRuleIndex(urlRewrites, hostHintOf: \.hostHint)
+            reqHeaderIndex = HostRuleIndex(reqHeaders, hostHintOf: \.hostHint)
+            resHeaderIndex = HostRuleIndex(resHeaders, hostHintOf: \.hostHint)
+            reqBodyIndex = HostRuleIndex(reqBodies, hostHintOf: \.hostHint)
+            resBodyIndex = HostRuleIndex(resBodies, hostHintOf: \.hostHint)
+            mapLocalIndex = HostRuleIndex(mapLocals, hostHintOf: \.hostHint)
+            reqScriptIndex = HostRuleIndex(reqScripts, hostHintOf: \.hostHint)
+            resScriptIndex = HostRuleIndex(resScripts, hostHintOf: \.hostHint)
+
+            var exactRuleHosts = Set<String>()
+            exactRuleHosts.formUnion(urlRewriteIndex.byHost.keys)
+            exactRuleHosts.formUnion(reqHeaderIndex.byHost.keys)
+            exactRuleHosts.formUnion(resHeaderIndex.byHost.keys)
+            exactRuleHosts.formUnion(reqBodyIndex.byHost.keys)
+            exactRuleHosts.formUnion(resBodyIndex.byHost.keys)
+            exactRuleHosts.formUnion(mapLocalIndex.byHost.keys)
+            exactRuleHosts.formUnion(reqScriptIndex.byHost.keys)
+            exactRuleHosts.formUnion(resScriptIndex.byHost.keys)
+            knownExactRuleHosts = exactRuleHosts
         }
 
         public var bodyBufferLimit: Int {
@@ -321,18 +401,24 @@
         }
 
         public func isMITMTarget(host: String) -> Bool {
-            let lower = host.lowercased()
-            for excluded in mitmExcludedHostnames {
-                if AdBlockPatternUtility.matchesMITMHostname(lower, pattern: excluded) {
-                    return false
-                }
+            let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty else { return false }
+            if AdBlockPatternUtility.isNeverMITMHost(lower) {
+                return false
             }
-            for pattern in mitmHostnames {
-                if AdBlockPatternUtility.matchesMITMHostname(lower, pattern: pattern) {
-                    return true
-                }
+            if mitmExcludedMatcher.matches(lower) {
+                return false
             }
-            return false
+            return mitmTargetMatcher.matches(lower)
+        }
+
+        public func hostHasActiveRules(_ host: String) -> Bool {
+            let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty else { return false }
+            if knownExactRuleHosts.contains(lower) {
+                return true
+            }
+            return isMITMTarget(host: lower)
         }
 
         public func resolveAppName(forHost rawHost: String) -> String {
@@ -351,27 +437,7 @@
                 }
             }
 
-            let fallbacks: [(String, String)] = [
-                ("bilibili", "哔哩哔哩"), ("biliapi", "哔哩哔哩"), ("hdslb.com", "哔哩哔哩"),
-                ("tieba", "百度贴吧"),
-                ("cainiao", "菜鸟"),
-                ("taobao", "淘宝 / 阿里"), ("alicdn", "淘宝 / 阿里"), ("mmstat", "淘宝 / 阿里"), ("tanx.com", "淘宝 / 阿里"),
-                ("jd.com", "京东"), ("360buy", "京东"),
-                ("xiaohongshu", "小红书"), ("xhscdn", "小红书"),
-                ("weibo", "微博"),
-                ("zhihu", "知乎"),
-                ("pangolin", "抖音 / 穿山甲"), ("pangle", "抖音 / 穿山甲"), ("snssdk", "抖音 / 穿山甲"), ("douyin", "抖音 / 穿山甲"), ("zijieapi", "字节跳动"),
-                ("gdt.qq.com", "腾讯广告"), ("e.qq.com", "腾讯广告"),
-                ("qq.com", "腾讯 / QQ"), ("weixin", "微信"), ("wechat", "微信"),
-                ("baidu.com", "百度"), ("pos.baidu.com", "百度广告"),
-                ("meituan", "美团"), ("dianping", "大众点评"),
-                ("amap.com", "高德地图"),
-                ("pocketuni.net", "PU口袋校园"),
-                ("12306.cn", "铁路 12306"),
-                ("youtube", "YouTube"), ("googlevideo", "YouTube"),
-                ("doubleclick", "Google Ads"), ("googlesyndication", "Google Ads"),
-            ]
-            for (keyword, name) in fallbacks where host.contains(keyword) {
+            for (keyword, name) in Self.fallbackAppKeywords where host.contains(keyword) {
                 return name
             }
             return host
@@ -379,10 +445,10 @@
 
         public func needsRequestBuffering(for url: String) -> Bool {
             let host = Self.hostFromURLString(url)
-            if requestBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if reqBodyIndex.candidates(forHost: host).contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if requestScripts.contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if reqScriptIndex.candidates(forHost: host).contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
@@ -390,13 +456,13 @@
 
         public func needsResponseBuffering(for url: String) -> Bool {
             let host = Self.hostFromURLString(url)
-            if responseHeaderRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if resHeaderIndex.candidates(forHost: host).contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if resBodyIndex.candidates(forHost: host).contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseScripts.contains(where: { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if resScriptIndex.candidates(forHost: host).contains(where: { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
@@ -404,10 +470,10 @@
 
         public func needsResponseBodyBuffering(for url: String) -> Bool {
             let host = Self.hostFromURLString(url)
-            if responseBodyRewrites.contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if resBodyIndex.candidates(forHost: host).contains(where: { matchesURL($0.urlRegex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
-            if responseScripts.contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
+            if resScriptIndex.candidates(forHost: host).contains(where: { $0.rule.requiresBody && matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }) {
                 return true
             }
             return false
@@ -415,12 +481,12 @@
 
         public func hasMatchingRequestScript(for url: String) -> Bool {
             let host = Self.hostFromURLString(url)
-            return requestScripts.contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
+            return reqScriptIndex.candidates(forHost: host).contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
         }
 
         public func hasMatchingResponseScript(for url: String) -> Bool {
             let host = Self.hostFromURLString(url)
-            return responseScripts.contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
+            return resScriptIndex.candidates(forHost: host).contains { matchesURL($0.regex, hostHint: $0.hostHint, url: url, reqHost: host) }
         }
 
         // MARK: - Request Phase
@@ -433,12 +499,12 @@
             var reqHost = request.host.lowercased()
 
             // 1. Map Local
-            for entry in mapLocals where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+            for entry in mapLocalIndex.candidates(forHost: reqHost) where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 return .respond(buildMapLocalResponse(entry.rule))
             }
 
             // 2. URL Rewrite
-            for entry in urlRewrites where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+            for entry in urlRewriteIndex.candidates(forHost: reqHost) where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 switch entry.rule.action {
                 case .reject:
                     return .closeConnection
@@ -503,13 +569,13 @@
             }
 
             // 3. Request Header Rewrites
-            for entry in requestHeaderRewrites where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+            for entry in reqHeaderIndex.candidates(forHost: reqHost) where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 applyHeaderRewrite(entry, to: &request.headers)
             }
 
             // 4. Request Body Rewrites
             if !request.body.isEmpty {
-                let matchingBodyRules = requestBodyRewrites.filter {
+                let matchingBodyRules = reqBodyIndex.candidates(forHost: reqHost).filter {
                     matchesURL($0.urlRegex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
                 }
                 if !matchingBodyRules.isEmpty, var text = String(data: request.body, encoding: .utf8) {
@@ -533,7 +599,7 @@
 
             // 5. Request Scripts
             if let scriptRuntime {
-                for entry in requestScripts where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+                for entry in reqScriptIndex.candidates(forHost: reqHost) where matchesURL(entry.regex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                     guard let source = resolveScriptSource(for: entry.rule.scriptURL) else { continue }
                     let outcome = scriptRuntime.executeRequestScript(
                         rule: entry.rule,
@@ -567,14 +633,14 @@
             let reqHost = request.host.lowercased()
 
             // 1. Response Header Rewrites
-            for entry in responseHeaderRewrites where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
+            for entry in resHeaderIndex.candidates(forHost: reqHost) where matchesURL(entry.urlRegex, hostHint: entry.hostHint, url: request.url, reqHost: reqHost) {
                 applyHeaderRewrite(entry, to: &response.headers)
             }
 
-            let matchingBodyRules = responseBodyRewrites.filter {
+            let matchingBodyRules = resBodyIndex.candidates(forHost: reqHost).filter {
                 matchesURL($0.urlRegex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
             }
-            let matchingScripts = responseScripts.filter {
+            let matchingScripts = resScriptIndex.candidates(forHost: reqHost).filter {
                 matchesURL($0.regex, hostHint: $0.hostHint, url: request.url, reqHost: reqHost)
             }
             guard !matchingBodyRules.isEmpty || !matchingScripts.isEmpty else {

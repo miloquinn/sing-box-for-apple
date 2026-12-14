@@ -128,7 +128,7 @@
             try ensureCurrent(generation, profileID)
             try await BlockingIO.run {
                 var error: NSError?
-                LibboxParseConfig(remoteContent, &error)
+                LibboxCheckConfig(remoteContent, &error)
                 if let error {
                     throw error
                 }
@@ -137,7 +137,7 @@
                 throw CancellationError()
             }
             let oldContent = try await latestProfile.readAsync()
-            if oldContent != remoteContent {
+            if !Profile.isSemanticallyEquivalentConfig(oldContent, remoteContent) {
                 try ensureCurrent(generation, profileID)
                 try await latestProfile.writeAsync(remoteContent)
                 do {

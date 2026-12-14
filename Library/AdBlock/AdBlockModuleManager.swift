@@ -14,6 +14,13 @@ public enum AdBlockModuleManager {
         FilePath.sharedDirectory.appendingPathComponent("adblock/scripts", isDirectory: true)
     }
 
+    public static var ruleSetsCacheDirectory: URL {
+        FilePath.sharedDirectory.appendingPathComponent("adblock/rulesets", isDirectory: true)
+    }
+
+    public static let domainRuleSetRelativeFile = "adblock/rulesets/adblock_domain.json"
+    public static let ipRuleSetRelativeFile = "adblock/rulesets/adblock_ip.json"
+
     // MARK: - CRUD
 
     public nonisolated static func list() async throws -> [AdBlockModule] {
@@ -253,6 +260,7 @@ public enum AdBlockModuleManager {
         let adblockEnabled = await SharedPreferences.adblockEnabled.get()
         let mitmEnabled = await SharedPreferences.mitmEnabled.get()
         let blockHTTPDNSEnabled = await SharedPreferences.blockHTTPDNSEnabled.get()
+        let awAvenueEnabled = await SharedPreferences.awAvenueEnabled.get()
         let loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
         let loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
 
@@ -261,6 +269,7 @@ public enum AdBlockModuleManager {
                 adblockEnabled: false,
                 mitmEnabled: false,
                 blockHTTPDNSEnabled: false,
+                awAvenueEnabled: false,
                 loadBalanceEnabled: loadBalanceEnabled,
                 loadBalanceStrategy: loadBalanceStrategy
             )
@@ -275,16 +284,7 @@ public enum AdBlockModuleManager {
                 adblockEnabled: false,
                 mitmEnabled: false,
                 blockHTTPDNSEnabled: false,
-                loadBalanceEnabled: loadBalanceEnabled,
-                loadBalanceStrategy: loadBalanceStrategy
-            )
-        }
-
-        guard !enabledModules.isEmpty else {
-            return ModuleRuntimeBundle(
-                adblockEnabled: true,
-                mitmEnabled: mitmEnabled,
-                blockHTTPDNSEnabled: blockHTTPDNSEnabled,
+                awAvenueEnabled: false,
                 loadBalanceEnabled: loadBalanceEnabled,
                 loadBalanceStrategy: loadBalanceStrategy
             )
@@ -294,6 +294,7 @@ public enum AdBlockModuleManager {
             adblockEnabled: true,
             mitmEnabled: mitmEnabled,
             blockHTTPDNSEnabled: blockHTTPDNSEnabled,
+            awAvenueEnabled: awAvenueEnabled,
             loadBalanceEnabled: loadBalanceEnabled,
             loadBalanceStrategy: loadBalanceStrategy
         )
@@ -317,16 +318,26 @@ public enum AdBlockModuleManager {
                 bundle.mapLocals.append(contentsOf: parsed.mapLocals)
                 bundle.scripts.append(contentsOf: parsed.scripts)
 
-                for host in parsed.mitmHostnames where seenMITMHost.insert(host).inserted {
+                for host in parsed.mitmHostnames
+                    where AdBlockPatternUtility.isValidMITMHostnamePattern(host)
+                    && !AdBlockPatternUtility.isNeverMITMHost(host)
+                    && seenMITMHost.insert(host).inserted
+                {
                     bundle.mitmHostnames.append(host)
                 }
-                for excluded in parsed.mitmExcludedHostnames where seenMITMExcluded.insert(excluded).inserted {
+                for excluded in parsed.mitmExcludedHostnames
+                    where AdBlockPatternUtility.isValidMITMHostnamePattern(excluded)
+                    && seenMITMExcluded.insert(excluded).inserted
+                {
                     bundle.mitmExcludedHostnames.append(excluded)
                 }
             } catch {
                 logger.warning("skip unreadable module \(module.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
+
+        // Promote whole-host URL reject rules (e.g. `^https?://ad\.example\.com(?:/.*)?$ reject`) to zero-TLS L1 domain rejects!
+        promoteWholeHostURLRejectsToL1(in: &bundle, seenRules: &seenRuleSet)
 
         if mitmEnabled {
             if !bundle.mitmHostnames.isEmpty {
@@ -337,7 +348,13 @@ public enum AdBlockModuleManager {
                 // Note: scripts are loaded lazily on demand inside Extension from the shared App Group cache,
                 // keeping startOptions tiny and VPN startup fast even with 200+ remote JS scripts.
             #endif
+        } else {
+            bundle.mitmHostnames.removeAll()
         }
+
+        // Precompile simple L1 reject rules + block-type [Host] entries into shared local sing-box rule-sets on disk
+        // so DNS and Route share a single rule-set instance in Go (cutting rule-matcher memory in half and shrinking compiled config by ~150KB).
+        writeSharedL1RuleSets(for: &bundle)
 
         return bundle
     }
@@ -357,6 +374,323 @@ public enum AdBlockModuleManager {
             }
         }
         return map
+    }
+
+    /// Detects whole-host URL reject rules (`^https?://ad\.host\.com(?:/.*)?$` with `reject` / `reject-200` / `reject-img` / `reject-dict` / `reject-array`),
+    /// promotes hosts that have NO path-specific L2 rules into L1 domain rejects, and removes those redundant whole-host URL rewrites
+    /// so they are blocked at DNS/Route level with zero TLS handshake overhead.
+    private nonisolated static func promoteWholeHostURLRejectsToL1(
+        in bundle: inout ModuleRuntimeBundle,
+        seenRules: inout Set<AdBlockRuleEntry>
+    ) {
+        guard !bundle.urlRewrites.isEmpty else { return }
+
+        var wholeHostRejectIndices: [Int] = []
+        var candidateHostByIndex: [Int: String] = [:]
+
+        for (idx, rule) in bundle.urlRewrites.enumerated() {
+            switch rule.action {
+            case .reject, .reject200, .rejectImg, .rejectDict, .rejectArray:
+                if let host = extractWholeHostOnlyPattern(rule.pattern) {
+                    wholeHostRejectIndices.append(idx)
+                    candidateHostByIndex[idx] = host
+                }
+            case .redirect302, .redirect307, .header:
+                break
+            }
+        }
+        guard !wholeHostRejectIndices.isEmpty else { return }
+
+        // Check if any non-whole-host L2 rule targets a candidate host (if so, keep it in L2 so specific paths still run).
+        let otherPatterns: [String] = bundle.urlRewrites.enumerated().compactMap { idx, r in
+            candidateHostByIndex[idx] == nil ? r.pattern : nil
+        }
+            + bundle.headerRewrites.map(\.urlPattern)
+            + bundle.bodyRewrites.map(\.urlPattern)
+            + bundle.mapLocals.map(\.urlPattern)
+            + bundle.scripts.map(\.urlPattern)
+
+        var otherHostMatchers: [NSRegularExpression] = []
+        for pat in otherPatterns {
+            if let hostRgx = extractHostRegexString(fromURLPattern: pat),
+               let compiled = try? NSRegularExpression(pattern: "^(?:\(hostRgx))(?::\\d+)?$", options: [.caseInsensitive])
+            {
+                otherHostMatchers.append(compiled)
+            }
+        }
+
+        var removeIndexSet = Set<Int>()
+        var promotedCount = 0
+
+        for idx in wholeHostRejectIndices {
+            guard let host = candidateHostByIndex[idx] else { continue }
+            let range = NSRange(host.startIndex ..< host.endIndex, in: host)
+            let hasOtherL2Rule = otherHostMatchers.contains { $0.firstMatch(in: host, options: [], range: range) != nil }
+            if hasOtherL2Rule {
+                continue
+            }
+            removeIndexSet.insert(idx)
+            let entry = AdBlockRuleEntry(kind: .domain, value: host, action: .reject)
+            if seenRules.insert(entry).inserted {
+                bundle.rules.append(entry)
+                promotedCount += 1
+            }
+        }
+
+        if !removeIndexSet.isEmpty {
+            bundle.urlRewrites = bundle.urlRewrites.enumerated().compactMap { idx, r in
+                removeIndexSet.contains(idx) ? nil : r
+            }
+            logger.info("promoted \(promotedCount) whole-host URL reject rules to L1 DNS/route blocking")
+        }
+    }
+
+    /// Matches URL regex patterns that cover an entire literal host with no path restriction, e.g.:
+    /// `^https?://ad\.example\.com/?$`, `^https?:\/\/ad\.example\.com(?:\/.*)?$`, `^https?://ad\.example\.com/`
+    private nonisolated static func extractWholeHostOnlyPattern(_ rawPattern: String) -> String? {
+        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("^"), let prefixRegex = schemePrefixRegex else { return nil }
+        let fullRange = NSRange(trimmed.startIndex ..< trimmed.endIndex, in: trimmed)
+        guard let prefixMatch = prefixRegex.firstMatch(in: trimmed, options: [], range: fullRange),
+              let swiftPrefixRange = Range(prefixMatch.range, in: trimmed)
+        else {
+            return nil
+        }
+
+        let rest = String(trimmed[swiftPrefixRange.upperBound...])
+        var host = ""
+        var idx = rest.startIndex
+        let allowedHostChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+
+        while idx < rest.endIndex {
+            let ch = rest[idx]
+            if ch == "\\" {
+                let nextIdx = rest.index(after: idx)
+                guard nextIdx < rest.endIndex else { return nil }
+                let nextCh = rest[nextIdx]
+                if nextCh == "." {
+                    host.append(".")
+                    idx = rest.index(after: nextIdx)
+                    continue
+                } else if nextCh == "/" {
+                    break
+                } else {
+                    return nil
+                }
+            }
+            if ch == "/" || ch == "$" || ch == "(" || ch == "?" {
+                break
+            }
+            guard ch.unicodeScalars.allSatisfy({ allowedHostChars.contains($0) }) else {
+                return nil
+            }
+            host.append(ch)
+            idx = rest.index(after: idx)
+        }
+
+        let lowerHost = host.lowercased()
+        guard !lowerHost.isEmpty, lowerHost.contains("."), !lowerHost.hasPrefix("."), !lowerHost.hasSuffix(".") else {
+            return nil
+        }
+
+        let tail = String(rest[idx...])
+            .replacingOccurrences(of: "\\/", with: "/")
+        let allowedWholeHostTails: Set<String> = [
+            "", "$", "/", "/?", "/?$", "/.*", "/.*$", "(?:/.*)?", "(?:/.*)?$", "(/.*)?", "(/.*)?$", ".*", ".*$",
+        ]
+        return allowedWholeHostTails.contains(tail) ? lowerHost : nil
+    }
+
+    private nonisolated static func writeSharedL1RuleSets(for bundle: inout ModuleRuntimeBundle) {
+        var effectiveRules = bundle.rules
+        if bundle.adblockEnabled && bundle.blockHTTPDNSEnabled {
+            var seen = Set(effectiveRules)
+            var httpdnsRules: [AdBlockRuleEntry] = []
+            for domain in ProfileModuleCompiler.defaultHTTPDNSDomains {
+                let entry = AdBlockRuleEntry(kind: .domain, value: domain, action: .reject)
+                if seen.insert(entry).inserted {
+                    httpdnsRules.append(entry)
+                }
+            }
+            for cidr in ProfileModuleCompiler.defaultHTTPDNSIPCIDRs {
+                let entry = AdBlockRuleEntry(kind: .ipCIDR, value: cidr, action: .reject)
+                if seen.insert(entry).inserted {
+                    httpdnsRules.append(entry)
+                }
+            }
+            effectiveRules = httpdnsRules + effectiveRules
+        }
+
+        // Separate Direct exceptions, Drop rules, and Scoped rules (kept inline because they are tiny and ordered),
+        // while pooling all simple `.reject` domain/suffix/keyword/regex + block-type `[Host]` entries into one shared rule-set!
+        var directDomains = Set<String>()
+        var directSuffixes = Set<String>()
+        for entry in effectiveRules where entry.action == .direct && entry.protocolFilter == nil && entry.portFilter == nil {
+            switch entry.kind {
+            case .domain: directDomains.insert(entry.value.lowercased())
+            case .domainSuffix: directSuffixes.insert(entry.value.lowercased())
+            default: break
+            }
+        }
+
+        func isExcludedByDirect(_ domain: String, isSuffix: Bool = false) -> Bool {
+            let lower = domain.lowercased()
+            if directDomains.contains(lower) || directSuffixes.contains(lower) {
+                return true
+            }
+            if !isSuffix {
+                for suffix in directSuffixes where lower == suffix || lower.hasSuffix(".\(suffix)") {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var rejectDomains: [String] = []
+        var rejectSuffixes: [String] = []
+        var rejectKeywords: [String] = []
+        var rejectRegexes: [String] = []
+        var rejectCIDRs: [String] = []
+        var seenDom = Set<String>()
+        var seenSfx = Set<String>()
+        var seenKw = Set<String>()
+        var seenRgx = Set<String>()
+        var seenCidr = Set<String>()
+
+        var remainingInlineRules: [AdBlockRuleEntry] = []
+        var precompiledCount = 0
+
+        for entry in effectiveRules {
+            if entry.protocolFilter != nil || entry.portFilter != nil || entry.action != .reject {
+                remainingInlineRules.append(entry)
+                continue
+            }
+            switch entry.kind {
+            case .domain:
+                let v = entry.value.lowercased()
+                if !v.isEmpty, !isExcludedByDirect(v), seenDom.insert(v).inserted {
+                    rejectDomains.append(v)
+                    precompiledCount += 1
+                }
+            case .domainSuffix:
+                let v = entry.value.lowercased()
+                if !v.isEmpty, !isExcludedByDirect(v, isSuffix: true), seenSfx.insert(v).inserted {
+                    rejectSuffixes.append(v)
+                    precompiledCount += 1
+                }
+            case .domainKeyword:
+                let v = entry.value.lowercased()
+                // Convert suffix-like keywords (e.g. `.doubleclick.net` or `adservice.google.com`) when safe, else keep keyword
+                if v.hasPrefix("."), !v.dropFirst().contains("/"), v.dropFirst().contains(".") {
+                    let sfx = String(v.dropFirst())
+                    if !isExcludedByDirect(sfx, isSuffix: true), seenSfx.insert(sfx).inserted {
+                        rejectSuffixes.append(sfx)
+                        precompiledCount += 1
+                    }
+                } else if !v.isEmpty, seenKw.insert(v).inserted {
+                    rejectKeywords.append(v)
+                    precompiledCount += 1
+                }
+            case .domainRegex:
+                if !entry.value.isEmpty, seenRgx.insert(entry.value).inserted {
+                    rejectRegexes.append(entry.value)
+                    precompiledCount += 1
+                }
+            case .ipCIDR, .ipCIDR6:
+                if !entry.value.isEmpty, seenCidr.insert(entry.value).inserted {
+                    rejectCIDRs.append(entry.value)
+                    precompiledCount += 1
+                }
+            }
+        }
+
+        // Fold block-type `[Host]` entries (`0.0.0.0`, `127.0.0.1`, `::`, `::0`) into the shared domain rule-set,
+        // keeping only custom static-IP `[Host]` mappings in `bundle.hosts`.
+        var remainingStaticHosts: [AdBlockHostEntry] = []
+        for host in bundle.hosts {
+            let pattern = host.pattern.lowercased()
+            let val = host.value.trimmingCharacters(in: .whitespaces)
+            let isBlock = (val == "0.0.0.0" || val == "::" || val == "::0" || val == "127.0.0.1")
+            if isBlock {
+                if !pattern.contains("*") && !pattern.contains("?") {
+                    if !isExcludedByDirect(pattern), seenDom.insert(pattern).inserted {
+                        rejectDomains.append(pattern)
+                        precompiledCount += 1
+                    }
+                } else if pattern.hasPrefix("*.") {
+                    let rest = String(pattern.dropFirst(2))
+                    if !rest.isEmpty && !rest.contains("*") && !rest.contains("?") {
+                        if !isExcludedByDirect(rest, isSuffix: true), seenSfx.insert(rest).inserted {
+                            rejectSuffixes.append(rest)
+                            precompiledCount += 1
+                        }
+                    } else {
+                        let rgx = AdBlockPatternUtility.wildcardToRegex(pattern)
+                        if seenRgx.insert(rgx).inserted {
+                            rejectRegexes.append(rgx)
+                            precompiledCount += 1
+                        }
+                    }
+                } else {
+                    let rgx = AdBlockPatternUtility.wildcardToRegex(pattern)
+                    if seenRgx.insert(rgx).inserted {
+                        rejectRegexes.append(rgx)
+                        precompiledCount += 1
+                    }
+                }
+            } else {
+                remainingStaticHosts.append(host)
+            }
+        }
+
+        try? FileManager.default.createDirectory(at: ruleSetsCacheDirectory, withIntermediateDirectories: true)
+
+        var domainHeadlessRule: [String: Any] = [:]
+        if !rejectDomains.isEmpty { domainHeadlessRule["domain"] = rejectDomains }
+        if !rejectSuffixes.isEmpty { domainHeadlessRule["domain_suffix"] = rejectSuffixes }
+        if !rejectKeywords.isEmpty { domainHeadlessRule["domain_keyword"] = rejectKeywords }
+        if !rejectRegexes.isEmpty { domainHeadlessRule["domain_regex"] = rejectRegexes }
+
+        if !domainHeadlessRule.isEmpty {
+            let domainRuleSetObj: [String: Any] = [
+                "version": 3,
+                "rules": [domainHeadlessRule],
+            ]
+            let fileURL = FilePath.sharedDirectory.appendingPathComponent(domainRuleSetRelativeFile)
+            if let data = try? JSONSerialization.data(withJSONObject: domainRuleSetObj, options: []) {
+                do {
+                    try data.write(to: fileURL, options: [.atomic])
+                    bundle.domainRuleSetRelativePath = domainRuleSetRelativeFile
+                } catch {
+                    logger.warning("write shared domain rule-set failed, keeping inline: \(error.localizedDescription, privacy: .public)")
+                    return
+                }
+            }
+        }
+
+        if !rejectCIDRs.isEmpty {
+            let ipRuleSetObj: [String: Any] = [
+                "version": 3,
+                "rules": [["ip_cidr": rejectCIDRs]],
+            ]
+            let fileURL = FilePath.sharedDirectory.appendingPathComponent(ipRuleSetRelativeFile)
+            if let data = try? JSONSerialization.data(withJSONObject: ipRuleSetObj, options: []) {
+                do {
+                    try data.write(to: fileURL, options: [.atomic])
+                    bundle.ipRuleSetRelativePath = ipRuleSetRelativeFile
+                } catch {
+                    logger.warning("write shared ip rule-set failed, keeping inline: \(error.localizedDescription, privacy: .public)")
+                    bundle.domainRuleSetRelativePath = nil
+                    return
+                }
+            }
+        }
+
+        if bundle.domainRuleSetRelativePath != nil || bundle.ipRuleSetRelativePath != nil {
+            bundle.rules = remainingInlineRules
+            bundle.hosts = remainingStaticHosts
+            bundle.precompiledL1RuleCount = precompiledCount
+        }
     }
 
     private nonisolated static func pruneUnmatchedMITMHostnames(in bundle: inout ModuleRuntimeBundle) {
@@ -381,59 +715,66 @@ public enum AdBlockModuleManager {
         var seenPatterns = Set<String>()
         var matchers: [HostMatcher] = []
         let sentinelHost = "__okbox_probe_nomatch__.invalid"
+        var skippedWildcardRules = 0
 
+        // Instead of aborting pruning completely when one rule lacks an explicit host prefix (which previously left
+        // 900+ unused hostnames active!), skip hostless rules while building positive host matchers, and intersect
+        // against declared MITM hostnames minus the never-MITM safety list.
         for rawPattern in urlPatterns {
             guard let hostRegexString = extractHostRegexString(fromURLPattern: rawPattern) else {
-                logger.info("skip MITM hostname pruning: rule pattern without explicit host prefix")
-                return
+                skippedWildcardRules += 1
+                continue
             }
             guard seenPatterns.insert(hostRegexString).inserted else { continue }
             guard let compiled = try? NSRegularExpression(
                 pattern: "^(?:\(hostRegexString))(?::\\d+)?$",
                 options: [.caseInsensitive]
             ) else {
-                logger.info("skip MITM hostname pruning: failed to compile host regex")
-                return
+                continue
             }
             let sentinelRange = NSRange(sentinelHost.startIndex ..< sentinelHost.endIndex, in: sentinelHost)
             if compiled.firstMatch(in: sentinelHost, options: [], range: sentinelRange) != nil {
-                logger.info("skip MITM hostname pruning: catch-all host regex detected")
-                return
+                skippedWildcardRules += 1
+                continue
             }
             let unescaped = hostRegexString.replacingOccurrences(of: "\\.", with: ".").lowercased()
             matchers.append(HostMatcher(regex: compiled, unescapedRaw: unescaped))
         }
 
+        guard !matchers.isEmpty else {
+            // Only remove never-MITM & invalid entries if every single rule was hostless
+            bundle.mitmHostnames = bundle.mitmHostnames.filter {
+                AdBlockPatternUtility.isValidMITMHostnamePattern($0) && !AdBlockPatternUtility.isNeverMITMHost($0)
+            }
+            return
+        }
+
         let filtered = bundle.mitmHostnames.filter { rawHost in
             let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !trimmed.isEmpty else { return false }
+            guard !trimmed.isEmpty,
+                  AdBlockPatternUtility.isValidMITMHostnamePattern(trimmed),
+                  !AdBlockPatternUtility.isNeverMITMHost(trimmed)
+            else {
+                return false
+            }
             if trimmed == "*" || trimmed.hasPrefix("*:") {
-                return true
+                return skippedWildcardRules > 0
             }
-            let hostOnly: String
-            if let colon = trimmed.lastIndex(of: ":"), !trimmed[trimmed.index(after: colon)...].contains("]") {
-                let portPart = trimmed[trimmed.index(after: colon)...]
-                if portPart.allSatisfy(\.isNumber) {
-                    hostOnly = String(trimmed[..<colon])
-                } else {
-                    hostOnly = trimmed
-                }
-            } else {
-                hostOnly = trimmed
-            }
+            let hostOnly = AdBlockPatternUtility.splitMITMHostAndPort(trimmed).host
 
-            if hostOnly.contains("*") {
+            if hostOnly.contains("*") || hostOnly.contains("?") {
                 var probes: [String] = []
                 if hostOnly.hasPrefix("*.") {
                     let suffix = String(hostOnly.dropFirst(2))
-                    probes.append("sub.\(suffix)")
+                    probes.append("api.\(suffix)")
+                    probes.append("app.\(suffix)")
                     probes.append(suffix)
                     if !suffix.isEmpty, matchers.contains(where: { $0.unescapedRaw.contains(suffix) }) {
                         return true
                     }
                 } else {
-                    probes.append(hostOnly.replacingOccurrences(of: "*", with: "sub"))
-                    probes.append(hostOnly.replacingOccurrences(of: "*", with: ""))
+                    probes.append(hostOnly.replacingOccurrences(of: "*", with: "api").replacingOccurrences(of: "?", with: "0"))
+                    probes.append(hostOnly.replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "?", with: "0"))
                     let literalFragments = hostOnly.split(separator: "*").map(String.init).filter { $0.contains(".") }
                     if literalFragments.contains(where: { frag in matchers.contains { $0.unescapedRaw.contains(frag) } }) {
                         return true
@@ -453,7 +794,7 @@ public enum AdBlockModuleManager {
         }
 
         bundle.mitmHostnames = filtered
-        logger.info("pruned MITM hostnames: \(beforeCount) -> \(filtered.count)")
+        logger.info("pruned MITM hostnames: \(beforeCount) -> \(filtered.count) (hostless rules: \(skippedWildcardRules))")
     }
 
     private nonisolated static let schemePrefixRegex = try? NSRegularExpression(

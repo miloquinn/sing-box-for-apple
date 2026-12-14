@@ -11,6 +11,7 @@ public struct ModuleListView: View {
     @State private var adblockEnabled = true
     @State private var mitmEnabled = false
     @State private var blockHTTPDNSEnabled = true
+    @State private var awAvenueEnabled = true
     @State private var loadBalanceEnabled = false
     @State private var loadBalanceStrategy: AdBlockLoadBalanceStrategy = .consistentHashing
     #if !os(tvOS)
@@ -181,6 +182,18 @@ public struct ModuleListView: View {
             .onChangeCompat(of: blockHTTPDNSEnabled) { newValue in
                 Task {
                     await SharedPreferences.blockHTTPDNSEnabled.set(newValue)
+                    await reloadServiceIfConnected()
+                    await refreshStatusOnly()
+                }
+            }
+
+            Toggle(isOn: $awAvenueEnabled) {
+                Label("AWAvenue App Ads Rule", systemImage: "checkmark.shield.fill")
+            }
+            .disabled(!adblockEnabled)
+            .onChangeCompat(of: awAvenueEnabled) { newValue in
+                Task {
+                    await SharedPreferences.awAvenueEnabled.set(newValue)
                     await reloadServiceIfConnected()
                     await refreshStatusOnly()
                 }
@@ -487,6 +500,7 @@ public struct ModuleListView: View {
         adblockEnabled = await SharedPreferences.adblockEnabled.get()
         mitmEnabled = await SharedPreferences.mitmEnabled.get()
         blockHTTPDNSEnabled = await SharedPreferences.blockHTTPDNSEnabled.get()
+        awAvenueEnabled = await SharedPreferences.awAvenueEnabled.get()
         loadBalanceEnabled = await SharedPreferences.loadBalanceEnabled.get()
         loadBalanceStrategy = AdBlockLoadBalanceStrategy(rawValue: await SharedPreferences.loadBalanceStrategy.get()) ?? .consistentHashing
         do {
