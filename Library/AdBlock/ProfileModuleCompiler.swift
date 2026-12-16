@@ -32,8 +32,30 @@ public enum ProfileModuleCompiler {
         "httpdns.ocloud.oppomobile.com",
         "httpdns.zybang.com",
         "httpdns.calorietech.com",
-        "httpdns.volcengineapi.com",
+        // ByteDance / Volcengine HTTPDNS (`httpdns.volcengineapi.com`) intentionally excluded
+        // to match singbox-sub-worker so iOS Doubao IME TTNet does not fail.
         "hdns.ksyun.com",
+    ]
+
+    /// Built-in L1 allow-list exempting critical ByteDance / Doubao IME infrastructure domains
+    /// that third-party ad lists (such as AWAvenue) over-block at DNS/Route level.
+    public static let defaultAdBlockAllowDomains: [String] = [
+        "scs.openspeech.cn",
+        "mssdk.volces.com",
+        "mssdk.zijieapi.com",
+        "abtest-ch.snssdk.com",
+        "open.snssdk.com",
+        "tnc0-bjlgy.zijieapi.com",
+        "tnc3-aliec1.toutiaoapi.com",
+        "tnc3-aliec2.bytedance.com",
+        "tnc3-aliec2.snssdk.com",
+        "tnc3-aliec2.toutiaoapi.com",
+        "tnc3-alisc1.bytedance.com",
+        "tnc3-alisc1.snssdk.com",
+        "tnc3-alisc1.toutiaoapi.com",
+        "tnc3-bjlgy.bytedance.com",
+        "tnc3-bjlgy.snssdk.com",
+        "tnc3-bjlgy.toutiaoapi.com",
     ]
 
     public static let defaultHTTPDNSIPCIDRs: [String] = [
@@ -193,9 +215,18 @@ public enum ProfileModuleCompiler {
                 injectedRouteRules.append(["action": "sniff"])
             }
 
-            // 1. L1 Module Rules (Direct exceptions first, then shared rule-set rejects, then remaining inline/scoped rejects)
+            // 1. L1 Module Rules (Direct exceptions first, then built-in allow-list, then shared rule-set rejects, then remaining inline/scoped rejects)
             let (directRouteRules, rejectRouteRules) = buildL1RouteRulesSplit(from: effectiveRules, directOutboundTag: directOutboundTag)
             injectedRouteRules.append(contentsOf: directRouteRules)
+            if bundle.adblockEnabled && !activeSharedRejectRuleSetTags.isEmpty,
+               let directTag = directOutboundTag,
+               !defaultAdBlockAllowDomains.isEmpty
+            {
+                injectedRouteRules.append([
+                    "domain": defaultAdBlockAllowDomains,
+                    "outbound": directTag,
+                ])
+            }
             if !activeSharedRejectRuleSetTags.isEmpty {
                 injectedRouteRules.append([
                     "rule_set": activeSharedRejectRuleSetTags,
@@ -204,11 +235,20 @@ public enum ProfileModuleCompiler {
             }
             injectedRouteRules.append(contentsOf: rejectRouteRules)
 
-            // 2. L1 DNS Rules ([Host] entries + shared domain rule-sets + inline domain rejects for fast DNS-level NXDOMAIN blocking)
+            // 2. L1 DNS Rules ([Host] entries + built-in allow-list + shared domain rule-sets + inline domain rejects for fast DNS-level NXDOMAIN blocking)
             if !bundle.hosts.isEmpty || !effectiveRules.isEmpty || !activeSharedDNSRuleSetTags.isEmpty {
                 var dns = (root["dns"] as? [String: Any]) ?? [:]
                 var existingDNSRules = (dns["rules"] as? [[String: Any]]) ?? []
                 var l1DNSRules: [[String: Any]] = []
+                if bundle.adblockEnabled && !activeSharedDNSRuleSetTags.isEmpty,
+                   let localDNSTag = findLocalDNSServerTag(in: root),
+                   !defaultAdBlockAllowDomains.isEmpty
+                {
+                    l1DNSRules.append([
+                        "domain": defaultAdBlockAllowDomains,
+                        "server": localDNSTag,
+                    ])
+                }
                 if !activeSharedDNSRuleSetTags.isEmpty {
                     l1DNSRules.append([
                         "rule_set": activeSharedDNSRuleSetTags,
@@ -341,6 +381,26 @@ public enum ProfileModuleCompiler {
         guard let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
         for outbound in outbounds {
             if (outbound["type"] as? String) == "direct", let tag = outbound["tag"] as? String, !tag.isEmpty {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func findLocalDNSServerTag(in root: [String: Any]) -> String? {
+        guard let dns = root["dns"] as? [String: Any],
+              let servers = dns["servers"] as? [[String: Any]]
+        else {
+            return nil
+        }
+        for server in servers {
+            if let tag = server["tag"] as? String, tag == "local" {
+                return tag
+            }
+        }
+        for server in servers {
+            let type = (server["type"] as? String) ?? ""
+            if type != "fakeip", let tag = server["tag"] as? String, tag != "remote", !tag.isEmpty {
                 return tag
             }
         }
@@ -637,7 +697,10 @@ public enum ProfileModuleCompiler {
     ) -> (matchRule: [String: Any], excludedRule: [String: Any]?, ports: Set<Int>) {
         var exact: [String] = []
         var suffix: [String] = []
-        var regex: [String] = []
+        var guardedRegex: [String] = []
+        var guardedSuffixes: [String] = []
+        var seenGuardedSuffixes = Set<String>()
+        var unguardedRegex: [String] = []
         var ports: Set<Int> = [80, 443]
         var matchAll = false
 
@@ -654,7 +717,18 @@ public enum ProfileModuleCompiler {
             if parsed.host == "*" {
                 matchAll = true
             } else {
-                classifyDomainPattern(parsed.host, exact: &exact, suffix: &suffix, regex: &regex)
+                var patternRegex: [String] = []
+                classifyDomainPattern(parsed.host, exact: &exact, suffix: &suffix, regex: &patternRegex)
+                if let compiledRegex = patternRegex.first {
+                    if let parentSuffix = AdBlockPatternUtility.staticParentSuffix(ofWildcardHost: parsed.host) {
+                        guardedRegex.append(compiledRegex)
+                        if seenGuardedSuffixes.insert(parentSuffix).inserted {
+                            guardedSuffixes.append(parentSuffix)
+                        }
+                    } else {
+                        unguardedRegex.append(compiledRegex)
+                    }
+                }
             }
         }
 
@@ -662,9 +736,34 @@ public enum ProfileModuleCompiler {
         if matchAll {
             matchRule["domain_regex"] = [".+"]
         } else {
-            if !exact.isEmpty { matchRule["domain"] = exact }
-            if !suffix.isEmpty { matchRule["domain_suffix"] = suffix }
-            if !regex.isEmpty { matchRule["domain_regex"] = regex }
+            var directRule: [String: Any] = [:]
+            if !exact.isEmpty { directRule["domain"] = exact }
+            if !suffix.isEmpty { directRule["domain_suffix"] = suffix }
+            if !unguardedRegex.isEmpty { directRule["domain_regex"] = unguardedRegex }
+
+            var guardedRule: [String: Any]?
+            if !guardedRegex.isEmpty, !guardedSuffixes.isEmpty {
+                guardedRule = [
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        ["domain_suffix": guardedSuffixes],
+                        ["domain_regex": guardedRegex],
+                    ],
+                ]
+            }
+
+            if !directRule.isEmpty, let guardedRule {
+                matchRule = [
+                    "type": "logical",
+                    "mode": "or",
+                    "rules": [directRule, guardedRule],
+                ]
+            } else if !directRule.isEmpty {
+                matchRule = directRule
+            } else if let guardedRule {
+                matchRule = guardedRule
+            }
         }
 
         var exExact: [String] = []

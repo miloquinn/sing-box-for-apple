@@ -828,6 +828,14 @@ public enum AdBlockPatternUtility {
         "aaplimg.com",
         "apple-dns.net",
         "push.apple.com",
+        // Doubao / ByteDance IME & Volcengine speech (strict TLS pinning)
+        "doubao.com",
+        "doubaocdn.com",
+        "bytespeech.com",
+        "openspeech.cn",
+        "oceancloudapi.com",
+        "volcengineapi.com",
+        "volces.com",
     ]
 
     private static let neverMITMHostRegexes: [NSRegularExpression] = [
@@ -841,7 +849,30 @@ public enum AdBlockPatternUtility {
         #"^img\d*\.luckincoffeecdn\.com$"#,
         #"^img\d*\.benlailife\.com$"#,
         #"^oimage[a-z0-9-]*\.ydstatic\.com$"#,
+        #"^p\d*\.pstatp\.com$"#,
+        #"^i\d*\.hoopchina\.com\.cn$"#,
+        #"^sf[a-z0-9-]*-fe-tos\.pglstatp-toutiao\.com$"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    /// Extracts the longest wildcard-free parent domain suffix (with at least 2 labels, e.g. `tuisong.baidu.com`)
+    /// from a wildcard hostname pattern such as `api*.tuisong.baidu.com` or `cdn.*.chelaileapp.cn`.
+    /// Used to guard `domain_regex` rules behind an O(1) `domain_suffix` pre-filter so non-matching connections
+    /// never invoke Go `regexp` backtracking.
+    public static func staticParentSuffix(ofWildcardHost rawPattern: String) -> String? {
+        let host = splitMITMHostAndPort(rawPattern).host
+        guard !host.isEmpty, host.contains("*") || host.contains("?") else { return nil }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3 else { return nil }
+        var tailLabels: [Substring] = []
+        for label in labels.reversed() {
+            if label.isEmpty || label.contains("*") || label.contains("?") {
+                break
+            }
+            tailLabels.append(label)
+        }
+        guard tailLabels.count >= 2 else { return nil }
+        return tailLabels.reversed().joined(separator: ".")
+    }
 
     /// Validates that a parsed `[MITM] hostname` token is a syntactic domain/wildcard (rejecting IP literals,
     /// malformed concatenations such as `.comhostname`, or tokens without a TLD dot).
