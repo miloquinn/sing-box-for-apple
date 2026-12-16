@@ -681,11 +681,37 @@ public enum ProfileModuleCompiler {
         }
 
         var dnsRules: [[String: Any]] = []
-        if let nxRule = makeDomainRule(domains: nxDomains, suffixes: nxSuffixes, keywords: [], regexes: nxRegexes) {
+        var guardedNXRegexes: [String] = []
+        var guardedNXSuffixes: [String] = []
+        var seenGuardedNXSuffixes = Set<String>()
+        var unguardedNXRegexes: [String] = []
+        for rgx in nxRegexes {
+            if let parentSuffix = AdBlockPatternUtility.staticParentSuffix(ofDomainRegex: rgx) {
+                guardedNXRegexes.append(rgx)
+                if seenGuardedNXSuffixes.insert(parentSuffix).inserted {
+                    guardedNXSuffixes.append(parentSuffix)
+                }
+            } else {
+                unguardedNXRegexes.append(rgx)
+            }
+        }
+        if let nxRule = makeDomainRule(domains: nxDomains, suffixes: nxSuffixes, keywords: [], regexes: unguardedNXRegexes) {
             var r = nxRule
             r["action"] = "predefined"
             r["rcode"] = "NXDOMAIN"
             dnsRules.append(r)
+        }
+        if !guardedNXRegexes.isEmpty, !guardedNXSuffixes.isEmpty {
+            dnsRules.append([
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    ["domain_suffix": guardedNXSuffixes],
+                    ["domain_regex": guardedNXRegexes],
+                ],
+                "action": "predefined",
+                "rcode": "NXDOMAIN",
+            ])
         }
         dnsRules.append(contentsOf: staticRules)
         return dnsRules

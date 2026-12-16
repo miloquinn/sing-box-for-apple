@@ -17,7 +17,7 @@ public final class NewProfileViewModel: BaseViewModel {
     @Published public var fileURL: URL?
     @Published public var remotePath = ""
     @Published public var autoUpdate = true
-    @Published public var autoUpdateInterval: Int32 = 60
+    @Published public var autoUpdateInterval: Int32 = Profile.defaultAutoUpdateIntervalMinutes
     @Published public var pickerPresented = false
 
     public let isImport: Bool

@@ -120,7 +120,7 @@ public struct NewProfileView: View {
                     }
                     Toggle("Auto Update", isOn: $viewModel.autoUpdate)
                     FormItem(String(localized: "Auto Update Interval")) {
-                        TextField("Auto Update Interval", text: $viewModel.autoUpdateInterval.stringBinding(defaultValue: 60), prompt: Text("In Minutes"))
+                        TextField("Auto Update Interval", text: $viewModel.autoUpdateInterval.stringBinding(defaultValue: Profile.defaultAutoUpdateIntervalMinutes), prompt: Text("In Minutes"))
                             .multilineTextAlignment(.trailing)
                         #if !os(macOS)
                             .keyboardType(.numberPad)

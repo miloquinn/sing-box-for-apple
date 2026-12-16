@@ -549,13 +549,31 @@ public enum AdBlockModuleManager {
         var rejectDomains: [String] = []
         var rejectSuffixes: [String] = []
         var rejectKeywords: [String] = []
-        var rejectRegexes: [String] = []
+        var guardedRejectRegexes: [String] = []
+        var guardedRejectSuffixes: [String] = []
+        var unguardedRejectRegexes: [String] = []
         var rejectCIDRs: [String] = []
         var seenDom = Set<String>()
         var seenSfx = Set<String>()
         var seenKw = Set<String>()
         var seenRgx = Set<String>()
+        var seenGuardedSfx = Set<String>()
         var seenCidr = Set<String>()
+
+        func appendRejectRegex(_ regex: String, wildcardHost: String? = nil) {
+            guard !regex.isEmpty, seenRgx.insert(regex).inserted else { return }
+            let parentSuffix = wildcardHost.flatMap { AdBlockPatternUtility.staticParentSuffix(ofWildcardHost: $0) }
+                ?? AdBlockPatternUtility.staticParentSuffix(ofDomainRegex: regex)
+            if let parentSuffix {
+                guardedRejectRegexes.append(regex)
+                if seenGuardedSfx.insert(parentSuffix).inserted {
+                    guardedRejectSuffixes.append(parentSuffix)
+                }
+            } else {
+                unguardedRejectRegexes.append(regex)
+            }
+            precompiledCount += 1
+        }
 
         var remainingInlineRules: [AdBlockRuleEntry] = []
         var precompiledCount = 0
@@ -592,10 +610,7 @@ public enum AdBlockModuleManager {
                     precompiledCount += 1
                 }
             case .domainRegex:
-                if !entry.value.isEmpty, seenRgx.insert(entry.value).inserted {
-                    rejectRegexes.append(entry.value)
-                    precompiledCount += 1
-                }
+                appendRejectRegex(entry.value)
             case .ipCIDR, .ipCIDR6:
                 if !entry.value.isEmpty, seenCidr.insert(entry.value).inserted {
                     rejectCIDRs.append(entry.value)
@@ -626,17 +641,11 @@ public enum AdBlockModuleManager {
                         }
                     } else {
                         let rgx = AdBlockPatternUtility.wildcardToRegex(pattern)
-                        if seenRgx.insert(rgx).inserted {
-                            rejectRegexes.append(rgx)
-                            precompiledCount += 1
-                        }
+                        appendRejectRegex(rgx, wildcardHost: pattern)
                     }
                 } else {
                     let rgx = AdBlockPatternUtility.wildcardToRegex(pattern)
-                    if seenRgx.insert(rgx).inserted {
-                        rejectRegexes.append(rgx)
-                        precompiledCount += 1
-                    }
+                    appendRejectRegex(rgx, wildcardHost: pattern)
                 }
             } else {
                 remainingStaticHosts.append(host)
@@ -645,16 +654,30 @@ public enum AdBlockModuleManager {
 
         try? FileManager.default.createDirectory(at: ruleSetsCacheDirectory, withIntermediateDirectories: true)
 
+        var domainRules: [[String: Any]] = []
         var domainHeadlessRule: [String: Any] = [:]
         if !rejectDomains.isEmpty { domainHeadlessRule["domain"] = rejectDomains }
         if !rejectSuffixes.isEmpty { domainHeadlessRule["domain_suffix"] = rejectSuffixes }
         if !rejectKeywords.isEmpty { domainHeadlessRule["domain_keyword"] = rejectKeywords }
-        if !rejectRegexes.isEmpty { domainHeadlessRule["domain_regex"] = rejectRegexes }
-
+        if !unguardedRejectRegexes.isEmpty { domainHeadlessRule["domain_regex"] = unguardedRejectRegexes }
         if !domainHeadlessRule.isEmpty {
+            domainRules.append(domainHeadlessRule)
+        }
+        if !guardedRejectRegexes.isEmpty, !guardedRejectSuffixes.isEmpty {
+            domainRules.append([
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    ["domain_suffix": guardedRejectSuffixes],
+                    ["domain_regex": guardedRejectRegexes],
+                ],
+            ])
+        }
+
+        if !domainRules.isEmpty {
             let domainRuleSetObj: [String: Any] = [
                 "version": 3,
-                "rules": [domainHeadlessRule],
+                "rules": domainRules,
             ]
             let fileURL = FilePath.sharedDirectory.appendingPathComponent(domainRuleSetRelativeFile)
             if let data = try? JSONSerialization.data(withJSONObject: domainRuleSetObj, options: []) {

@@ -874,6 +874,121 @@ public enum AdBlockPatternUtility {
         return tailLabels.reversed().joined(separator: ".")
     }
 
+    /// Conservatively extracts a static trailing parent domain suffix (at least 2 DNS labels, e.g. `doubleclick.net`)
+    /// from an end-anchored `domain_regex` (e.g. `^ad\d+\.foo\.doubleclick\.net$`).
+    /// Returns `nil` when the regex is unanchored, contains top-level alternation `|`, or has non-literal trailing tokens,
+    /// guaranteeing zero false negatives when used as an O(1) `domain_suffix` pre-filter.
+    public static func staticParentSuffix(ofDomainRegex rawRegex: String) -> String? {
+        var s = rawRegex.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix("(?i)") || s.hasPrefix("(?-i)") || s.hasPrefix("(?m)") {
+            if let end = s.firstIndex(of: ")") {
+                s = String(s[s.index(after: end)...])
+            } else {
+                break
+            }
+        }
+        guard s.hasSuffix("$"), !s.hasSuffix("\\$") else { return nil }
+        let body = String(s.dropLast())
+        guard !body.isEmpty else { return nil }
+
+        // Reject top-level alternation `|` so patterns like `^a\.foo\.com|b\.bar\.net$` are never over-narrowed.
+        var parenDepth = 0
+        var inCharClass = false
+        var escaped = false
+        for ch in body {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                continue
+            }
+            if inCharClass {
+                if ch == "]" { inCharClass = false }
+                continue
+            }
+            if ch == "[" {
+                inCharClass = true
+            } else if ch == "(" {
+                parenDepth += 1
+            } else if ch == ")" {
+                parenDepth = max(0, parenDepth - 1)
+            } else if ch == "|" && parenDepth == 0 {
+                return nil
+            }
+        }
+
+        // Walk backwards over literal DNS labels separated by escaped dots `\.`.
+        let chars = Array(body)
+        var i = chars.count - 1
+        var tailLabels: [String] = []
+        var currentLabel: [Character] = []
+
+        func isLiteralDNSChar(_ c: Character) -> Bool {
+            c.isASCII && (c.isLetter || c.isNumber || c == "-")
+        }
+
+        while i >= 0 {
+            let c = chars[i]
+            if isLiteralDNSChar(c) {
+                // Ensure this literal character is not itself escaped (e.g. `\d`, `\w`, `\s`).
+                if i > 0 && chars[i - 1] == "\\" {
+                    // Check if the backslash is escaped (`\\`) — if odd number of backslashes, `c` is an escape sequence.
+                    var bs = 0
+                    var k = i - 1
+                    while k >= 0 && chars[k] == "\\" {
+                        bs += 1
+                        k -= 1
+                    }
+                    if bs % 2 == 1 {
+                        currentLabel.removeAll()
+                        break
+                    }
+                }
+                currentLabel.append(c)
+                i -= 1
+            } else if c == "." && i > 0 && chars[i - 1] == "\\" {
+                // Escaped literal dot `\.`
+                var bs = 0
+                var k = i - 1
+                while k >= 0 && chars[k] == "\\" {
+                    bs += 1
+                    k -= 1
+                }
+                if bs % 2 == 1 && !currentLabel.isEmpty {
+                    tailLabels.append(String(currentLabel.reversed()).lowercased())
+                    currentLabel.removeAll()
+                    i -= 2
+                } else {
+                    currentLabel.removeAll()
+                    break
+                }
+            } else {
+                // Hit a regex metacharacter (quantifier, group, class, etc.).
+                // If we are right at the start of the regex (`^`) and have a complete literal label, accept it;
+                // otherwise discard the partial label because a quantifier/token precedes it.
+                if c == "^" && i == 0 && !currentLabel.isEmpty {
+                    tailLabels.append(String(currentLabel.reversed()).lowercased())
+                }
+                currentLabel.removeAll()
+                break
+            }
+        }
+        if i < 0 && !currentLabel.isEmpty {
+            tailLabels.append(String(currentLabel.reversed()).lowercased())
+        }
+
+        guard tailLabels.count >= 2 else { return nil }
+        guard let tld = tailLabels.first,
+              tld.count >= 2,
+              tld.hasPrefix("xn--") || tld.allSatisfy({ $0.isASCII && $0.isLetter })
+        else {
+            return nil
+        }
+        return tailLabels.reversed().joined(separator: ".")
+    }
+
     /// Validates that a parsed `[MITM] hostname` token is a syntactic domain/wildcard (rejecting IP literals,
     /// malformed concatenations such as `.comhostname`, or tokens without a TLD dot).
     public static func isValidMITMHostnamePattern(_ rawPattern: String) -> Bool {
